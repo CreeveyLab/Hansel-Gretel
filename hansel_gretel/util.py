@@ -1,7 +1,7 @@
 import pysam
 import numpy as np
 from math import ceil
-from hansel import Hansel
+from .hansel import Hansel
 import vcf
 
 from multiprocessing import Process, Queue, Value

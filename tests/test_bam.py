@@ -11,7 +11,7 @@ import tempfile
 import pytest
 import pysam
 
-from hansel import load_from_bam
+from hansel_gretel import load_from_bam
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ import random
 
 import numpy as np
 
-from hansel import Hansel
+from .hansel import Hansel
 from . import util
 
 #TODO Should the denom of the conditional use the unique variants at i-l or i?

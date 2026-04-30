@@ -5,6 +5,7 @@ import setuptools
 
 requirements = [
     "numpy",
+    "pysam",
 ]
 
 test_requirements = [

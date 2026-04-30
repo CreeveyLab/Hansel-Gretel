@@ -32,6 +32,10 @@ setuptools.setup(
     install_requires=requirements,
 
     entry_points = {
+        "console_scripts": [
+            "hansel-build=hansel.cli.bam_to_hansel:main",
+            "hansel-haplotype=hansel.cli.greedy_haplotype:main",
+        ],
     },
 
     classifiers = [

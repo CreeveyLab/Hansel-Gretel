@@ -11,7 +11,7 @@ import tempfile
 import pytest
 import pysam
 
-from hansel_gretel import load_from_bam
+from hansel_gretel import load_from_bam, generate_path, reweight_hansel_from_path, score_haplotype
 
 
 # ---------------------------------------------------------------------------
@@ -256,3 +256,231 @@ class TestLoadFromBam:
             assert "ref_pos" in site
             assert "alleles" in site
             assert site["contig"] == _CONTIG
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: load_from_bam → generate_path → reweight_hansel_from_path
+# ---------------------------------------------------------------------------
+
+class TestFullPipeline:
+
+    def test_generate_path_recovers_a_haplotype(self):
+        """generate_path returns a valid path of the correct length."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, probs, min_marginal = generate_path(len(sites), h, original_h)
+
+        assert path is not None, "generate_path should return a path"
+        # path[0] is the sentinel; variant symbols are path[1:]
+        assert len(path) == len(sites) + 1
+        seq = "".join(str(s) for s in path[1:])
+        assert len(seq) == len(sites)
+        assert all(b in "ACGT" for b in seq)
+
+    def test_generate_path_returns_log_probabilities(self):
+        """probs dict contains finite negative log10 values."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        _, probs, min_marginal = generate_path(len(sites), h, original_h)
+
+        assert probs is not None
+        assert "hp_current" in probs
+        assert "hp_original" in probs
+        assert probs["hp_current"] < 0   # log10 of a probability < 1
+        assert probs["hp_original"] < 0
+        assert 0.0 < min_marginal <= 1.0
+
+    def test_two_haplotypes_are_different_after_reweighting(self):
+        """Reweighting after the first path causes the second to differ."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        n = len(sites)
+
+        path1, _, min_marginal1 = generate_path(n, h, original_h)
+        assert path1 is not None
+        reweight_hansel_from_path(h, path1, min_marginal1)
+
+        path2, _, _ = generate_path(n, h, original_h)
+        assert path2 is not None
+
+        seq1 = "".join(str(s) for s in path1[1:])
+        seq2 = "".join(str(s) for s in path2[1:])
+        assert seq1 != seq2, "Second haplotype should differ after reweighting"
+
+    def test_reweighting_reduces_observations(self):
+        """reweight_hansel_from_path returns a positive number of spent observations."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, _, min_marginal = generate_path(len(sites), h, original_h)
+        assert path is not None
+
+        spent = reweight_hansel_from_path(h, path, min_marginal)
+        assert spent > 0, "Reweighting should remove some observations"
+
+    def test_probs_has_extended_fields(self):
+        """probs dict from generate_path includes n_traversed, n_requested, truncated."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        _, probs, _ = generate_path(len(sites), h, original_h)
+
+        assert "n_traversed" in probs
+        assert "n_requested" in probs
+        assert "truncated" in probs
+        assert probs["n_traversed"] == len(sites)
+        assert probs["n_requested"] == len(sites)
+        assert probs["truncated"] is False
+
+
+# ---------------------------------------------------------------------------
+# Tests for score_haplotype
+# ---------------------------------------------------------------------------
+
+class TestScoreHaplotype:
+
+    def test_returns_expected_keys(self):
+        """score_haplotype dict contains all documented keys."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, _, _ = generate_path(len(sites), h, original_h)
+        assert path is not None
+
+        scores = score_haplotype(path, original_h)
+
+        for key in ("hp_original", "baseline", "baseline_sd", "z_score",
+                    "p_analytical", "p_permutation", "n_traversed"):
+            assert key in scores, f"Missing key: {key}"
+
+    def test_n_traversed_matches_path_length(self):
+        """n_traversed equals the number of variant sites in the path."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, _, _ = generate_path(len(sites), h, original_h)
+
+        scores = score_haplotype(path, original_h)
+        assert scores["n_traversed"] == len(sites)
+        assert scores["n_traversed"] == len(path) - 1
+
+    def test_p_analytical_in_unit_interval(self):
+        """p_analytical is a valid probability."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, _, _ = generate_path(len(sites), h, original_h)
+
+        scores = score_haplotype(path, original_h)
+        assert 0.0 <= scores["p_analytical"] <= 1.0
+
+    def test_permutation_p_value_in_unit_interval(self):
+        """p_permutation is in [0, 1] when n_permutations > 0."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, _, _ = generate_path(len(sites), h, original_h)
+
+        scores = score_haplotype(path, original_h, n_permutations=200)
+        assert scores["p_permutation"] is not None
+        assert 0.0 <= scores["p_permutation"] <= 1.0
+
+    def test_permutation_none_when_zero_permutations(self):
+        """p_permutation is None when n_permutations=0 (default)."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, _, _ = generate_path(len(sites), h, original_h)
+
+        scores = score_haplotype(path, original_h, n_permutations=0)
+        assert scores["p_permutation"] is None
+
+    def test_hp_original_matches_generate_path(self):
+        """hp_original from score_haplotype matches hp_original from generate_path."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, probs, _ = generate_path(len(sites), h, original_h)
+
+        scores = score_haplotype(path, original_h)
+        assert abs(scores["hp_original"] - probs["hp_original"]) < 1e-6

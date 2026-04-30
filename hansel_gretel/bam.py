@@ -22,8 +22,10 @@ from .hansel import Hansel
 
 
 # The fixed DNA alphabet used for BAM-derived observations.
-_DNA_SYMBOLS = ["A", "C", "G", "T", "N"]
-_DNA_UNSYMBOLS = ["N"]
+# "_" is the sentinel required by generate_path / reweight_hansel_from_path;
+# it is never emitted from pileup but must exist in symbols_d.
+_DNA_SYMBOLS = ["A", "C", "G", "T", "N", "_"]
+_DNA_UNSYMBOLS = ["N", "_"]
 
 
 def _discover_variant_sites(bam_path, region, min_depth, min_allele_freq,
@@ -197,6 +199,15 @@ def _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window):
                     # site indices are 1-based inside Hansel (0 is sentinel)
                     hansel_obj.add_observation(allele_i, allele_j, si + 1, sj + 1)
                     hansel_obj.n_crumbs += 1
+
+            # Add end-sentinel observation for reads that reach the last variant site.
+            # This is required so that generate_path can complete a full path:
+            # get_counts_at(N) looks at self[a, b, N, N+1], which is only populated
+            # by these sentinel observations.
+            if spanned[-1][0] == len(sites) - 1:
+                last_allele = spanned[-1][1]
+                N = len(sites)
+                hansel_obj.add_observation(last_allele, '_', N, N + 1)
 
             hansel_obj.n_slices += 1
     finally:

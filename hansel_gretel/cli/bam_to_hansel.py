@@ -2,19 +2,24 @@
 """Build a Hansel co-occurrence graph from a BAM file and print a summary.
 
 Variant sites are discovered from pileup diversity alone — no reference
-FASTA or VCF is required.
+FASTA or VCF is required.  When a GTF/GFF3 annotation is supplied, a
+per-feature site-count table is printed — useful for exploratory analysis
+before running hansel-haplotype.
 
 Usage::
 
     hansel-build sample.bam
     hansel-build sample.bam --region chr1:10000-20000
+    hansel-build sample.bam --gtf annotation.gff --feature CDS
     hansel-build sample.bam --min-depth 10 --min-af 0.05 --window 50 --save my_run
 """
 
 import argparse
 import sys
 
-from hansel_gretel import load_from_bam
+import pysam
+
+from hansel_gretel import load_from_bam, parse_gtf
 
 
 def _build_parser():
@@ -23,16 +28,34 @@ def _build_parser():
         description=(
             "Build a Hansel co-occurrence graph from a sorted, indexed BAM file. "
             "Variant sites are discovered automatically from pileup diversity — "
-            "no reference FASTA or VCF is required."
+            "no reference FASTA or VCF is required.  Supply a GTF/GFF3 file to "
+            "summarise variant site counts across annotated features."
         ),
     )
     p.add_argument("bam", help="Sorted, indexed BAM file (.bai index must exist)")
-    p.add_argument(
+
+    region_group = p.add_mutually_exclusive_group()
+    region_group.add_argument(
         "--region",
         default=None,
         metavar="REGION",
         help="Restrict to a samtools-style region (e.g. chr1:10000-20000). "
-             "Default: scan the whole file.",
+             "Cannot be used with --gtf.",
+    )
+    region_group.add_argument(
+        "--gtf",
+        default=None,
+        metavar="FILE",
+        help="GTF or GFF3 annotation file.  Prints a per-feature summary table "
+             "instead of a single graph summary.  Cannot be used with --region.",
+    )
+
+    p.add_argument(
+        "--feature",
+        default="CDS",
+        metavar="STR",
+        help="Feature type to extract from the GTF/GFF3 (default: CDS). "
+             "Common values: CDS, gene, exon.  Ignored unless --gtf is set.",
     )
     p.add_argument(
         "--min-depth",
@@ -68,26 +91,24 @@ def _build_parser():
         default=None,
         metavar="INT",
         help="Maximum site-index distance between paired sites. "
-             "Recommended: set to ~50 for short reads. Default: unlimited.",
+             "Recommended: ~50 for short reads. Default: unlimited.",
     )
     p.add_argument(
         "--save",
         default=None,
         metavar="PREFIX",
-        help="Save the Hansel matrix to disk using this filename prefix "
-             "(e.g. --save my_run creates my_run.hansel.A~C.txt etc.).",
+        help="Save the Hansel matrix to disk using this filename prefix. "
+             "Ignored when --gtf is used.",
     )
     return p
 
 
-def main(argv=None):
-    args = _build_parser().parse_args(argv)
-
-    print(f"[hansel-build] Loading BAM: {args.bam}", flush=True)
+def _summarise_single(bam_path, region, args):
+    """Load and print a summary for one region."""
     try:
         hansel_obj, sites = load_from_bam(
-            args.bam,
-            region=args.region,
+            bam_path,
+            region=region,
             min_depth=args.min_depth,
             min_allele_freq=args.min_af,
             min_mapq=args.min_mapq,
@@ -96,7 +117,7 @@ def main(argv=None):
         )
     except ValueError as exc:
         print(f"[hansel-build] ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
+        return None, None
 
     print(f"[hansel-build] Variant sites : {len(sites)}")
     print(f"[hansel-build] Reads used    : {hansel_obj.n_slices}")
@@ -109,9 +130,63 @@ def main(argv=None):
         )
         print(f"  {idx:4d}  {site['contig']}:{site['ref_pos'] + 1:<10}  [{allele_str}]")
 
-    if args.save:
-        hansel_obj.save_hansel_dump(args.save)
-        print(f"\n[hansel-build] Matrix saved to prefix: {args.save}")
+    return hansel_obj, sites
+
+
+def main(argv=None):
+    args = _build_parser().parse_args(argv)
+
+    if args.gtf:
+        # --- GTF mode: per-feature site-count table ---
+        print(f"[hansel-build] Parsing {args.feature} features from {args.gtf}", flush=True)
+
+        with pysam.AlignmentFile(args.bam, "rb") as bam_fh:
+            bam_contigs = set(bam_fh.references)
+
+        try:
+            regions = parse_gtf(args.gtf, feature_type=args.feature,
+                                bam_contigs=bam_contigs)
+        except ValueError as exc:
+            print(f"[hansel-build] ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"[hansel-build] {len(regions)} {args.feature} feature(s) found\n")
+
+        header = f"{'label':<25}  {'region':<30}  {'sites':>5}  {'reads':>6}  {'observations':>12}"
+        print(header)
+        print("-" * len(header))
+
+        for region in regions:
+            try:
+                hansel_obj, sites = load_from_bam(
+                    args.bam,
+                    region=region["region_str"],
+                    min_depth=args.min_depth,
+                    min_allele_freq=args.min_af,
+                    min_mapq=args.min_mapq,
+                    min_baseq=args.min_baseq,
+                    window=args.window,
+                )
+                print(
+                    f"{region['label']:<25}  {region['region_str']:<30}  "
+                    f"{len(sites):>5}  {hansel_obj.n_slices:>6}  {hansel_obj.n_crumbs:>12}"
+                )
+            except ValueError:
+                print(
+                    f"{region['label']:<25}  {region['region_str']:<30}  "
+                    f"{'0':>5}  {'—':>6}  {'—':>12}"
+                )
+
+    else:
+        # --- Single-region mode (original behaviour) ---
+        region_label = args.region or "whole file"
+        print(f"[hansel-build] Loading BAM: {args.bam}  region: {region_label}", flush=True)
+
+        hansel_obj, sites = _summarise_single(args.bam, args.region, args)
+
+        if hansel_obj is not None and args.save:
+            hansel_obj.save_hansel_dump(args.save)
+            print(f"\n[hansel-build] Matrix saved to prefix: {args.save}")
 
 
 if __name__ == "__main__":

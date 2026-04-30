@@ -1,73 +1,154 @@
 #!/usr/bin/env python3
-"""Reconstruct haplotypes from a BAM file using greedy Hansel graph traversal.
+"""Reconstruct haplotypes from a BAM file using the Gretel algorithm.
 
 The graph is built from the BAM using pileup-driven variant-site discovery.
 After each traversal the evidence for the recovered path is down-weighted
 ("peeled") so that successive traversals favour different haplotypes.
-Results are printed as FASTA-like records to standard output.
+Results are printed as FASTA records to standard output.
 
 Usage::
 
     hansel-haplotype sample.bam
     hansel-haplotype sample.bam --n-haplotypes 3
     hansel-haplotype sample.bam --region chr1:10000-50000 --min-depth 10 --window 50
+    hansel-haplotype sample.bam --gtf annotation.gff --feature CDS
+    hansel-haplotype sample.bam --gtf annotation.gff --feature CDS --n-haplotypes 4
+    hansel-haplotype sample.bam --gtf annotation.gff --permutations 1000 --max-p 0.05
 """
 
 import argparse
 import sys
 
-from hansel_gretel import load_from_bam
-from hansel_gretel.hansel import HanselSymbol
+import pysam
+
+from hansel_gretel import (
+    load_from_bam, generate_path, reweight_hansel_from_path,
+    parse_gtf, score_haplotype,
+)
 
 
 # ---------------------------------------------------------------------------
-# Core traversal helpers
+# Per-region reconstruction
 # ---------------------------------------------------------------------------
 
-def _greedy_traverse(h, n_positions):
-    """Walk through all positions, always picking the highest-weight symbol.
+def _reconstruct_region(bam_path, region_str, label, args):
+    """Run the full Gretel pipeline for one region.
 
-    Parameters
-    ----------
-    h : hansel_gretel.Hansel
-        A populated Hansel co-occurrence graph.
-    n_positions : int
-        Number of variable positions in the graph.
-
-    Returns
-    -------
-    path : list of HanselSymbol
-        Ordered symbols (the start sentinel is excluded).
+    Returns a summary dict:
+        label, region_str, n_sites, n_haplotypes, best_log10p
+    Prints FASTA records to stdout.
+    Writes progress to stderr.
     """
-    sentinel_idx = 0
-    path = [HanselSymbol(h.symbols_i, sentinel_idx)]
-    for pos in range(1, n_positions + 1):
-        weights = h.get_edge_weights_at(pos, path)
-        if not weights:
-            break
-        best = max(weights, key=weights.get)
-        path.append(best)
-    return path[1:]  # drop sentinel
-
-
-def _peel(h, path, ratio):
-    """Down-weight evidence for *path* so the next traversal diverges.
-
-    Parameters
-    ----------
-    h : hansel_gretel.Hansel
-        The graph to update in-place.
-    path : list of HanselSymbol
-        The path whose evidence should be reduced.
-    ratio : float
-        Fraction of evidence to remove (e.g. 0.5 removes 50 %).
-    """
-    for i in range(len(path) - 1):
-        h.reweight_observation(
-            str(path[i]), str(path[i + 1]),
-            i + 1, i + 2,
-            ratio,
+    try:
+        h, sites = load_from_bam(
+            bam_path,
+            region=region_str,
+            min_depth=args.min_depth,
+            min_allele_freq=args.min_af,
+            min_mapq=args.min_mapq,
+            min_baseq=args.min_baseq,
+            window=args.window,
         )
+    except ValueError:
+        sys.stderr.write(f"[hansel-haplotype] SKIP {label} ({region_str}): no variant sites\n")
+        return {"label": label, "region_str": region_str,
+                "n_sites": 0, "n_haplotypes": 0, "best_log10p": None}
+
+    n_sites = len(sites)
+    if n_sites < args.min_sites:
+        sys.stderr.write(
+            f"[hansel-haplotype] SKIP {label} ({region_str}): "
+            f"only {n_sites} variant site(s) (--min-sites={args.min_sites})\n"
+        )
+        return {"label": label, "region_str": region_str,
+                "n_sites": n_sites, "n_haplotypes": 0, "best_log10p": None}
+
+    sys.stderr.write(
+        f"[hansel-haplotype] {label} ({region_str}): "
+        f"{n_sites} sites, {h.n_slices} reads\n"
+    )
+
+    original_h = h.copy()
+    n_recovered = 0
+    best_log10p = None
+
+    print(f"\n# region={region_str} label={label} sites={n_sites}")
+
+    for hap_n in range(1, args.n_haplotypes + 1):
+        path, probs, min_marginal = generate_path(n_sites, h, original_h)
+
+        if path is None:
+            sys.stderr.write(
+                f"[hansel-haplotype] {label}: no further haplotypes after {n_recovered}\n"
+            )
+            break
+
+        n_traversed = probs["n_traversed"]
+        truncated = probs["truncated"]
+        completeness = n_traversed / n_sites
+
+        # Stop if the path is too incomplete
+        if args.min_completeness is not None and completeness < args.min_completeness:
+            sys.stderr.write(
+                f"[hansel-haplotype] {label} hap {hap_n}: "
+                f"completeness={completeness:.2f} < --min-completeness={args.min_completeness}; stopping\n"
+            )
+            break
+
+        scores = score_haplotype(path, original_h, n_permutations=args.permutations)
+
+        hp = probs["hp_current"]
+        hp_uw = scores["hp_original"]
+
+        # Choose the p-value to filter on (permutation takes precedence if available)
+        p_filter = scores["p_permutation"] if scores["p_permutation"] is not None else scores["p_analytical"]
+
+        if args.max_p is not None and p_filter > args.max_p:
+            sys.stderr.write(
+                f"[hansel-haplotype] {label} hap {hap_n}: "
+                f"p={p_filter:.4f} > --max-p={args.max_p}; stopping\n"
+            )
+            break
+
+        if best_log10p is None or hp_uw > best_log10p:
+            best_log10p = hp_uw
+
+        seq = "".join(str(s) for s in path[1:])
+
+        # Build FASTA header
+        p_perm_str = (
+            f"  p_permutation={scores['p_permutation']:.4f}"
+            if scores["p_permutation"] is not None else ""
+        )
+        trunc_str = "  TRUNCATED" if truncated else ""
+
+        print(
+            f">{label}|haplotype_{hap_n}  region={region_str}"
+            f"  sites={n_traversed}/{n_sites}"
+            f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
+            f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
+            f"{p_perm_str}{trunc_str}"
+        )
+        print(seq)
+        n_recovered += 1
+
+        if truncated:
+            sys.stderr.write(
+                f"[hansel-haplotype] {label}: haplotype {hap_n} truncated at "
+                f"site {n_traversed}/{n_sites}; stopping region\n"
+            )
+            break
+
+        if hap_n < args.n_haplotypes:
+            reweight_hansel_from_path(h, path, min_marginal)
+
+    return {
+        "label":        label,
+        "region_str":   region_str,
+        "n_sites":      n_sites,
+        "n_haplotypes": n_recovered,
+        "best_log10p":  best_log10p,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -79,18 +160,37 @@ def _build_parser():
         prog="hansel-haplotype",
         description=(
             "Reconstruct haplotypes from a sorted, indexed BAM file using "
-            "repeated greedy traversal of a Hansel co-occurrence graph. "
+            "repeated greedy traversal of a Hansel co-occurrence graph (Gretel algorithm). "
             "Each traversal recovers one haplotype sequence; evidence for "
-            "that path is then peeled away before the next traversal."
+            "that path is then peeled away before the next traversal. "
+            "Optionally, supply a GTF/GFF3 annotation to reconstruct haplotypes "
+            "for each annotated feature independently."
         ),
     )
     p.add_argument("bam", help="Sorted, indexed BAM file (.bai index must exist)")
-    p.add_argument(
+
+    region_group = p.add_mutually_exclusive_group()
+    region_group.add_argument(
         "--region",
         default=None,
         metavar="REGION",
         help="Restrict to a samtools-style region (e.g. chr1:10000-20000). "
-             "Default: scan the whole file.",
+             "Cannot be used with --gtf.",
+    )
+    region_group.add_argument(
+        "--gtf",
+        default=None,
+        metavar="FILE",
+        help="GTF or GFF3 annotation file.  Haplotypes are reconstructed "
+             "independently for each annotated feature.  Cannot be used with --region.",
+    )
+
+    p.add_argument(
+        "--feature",
+        default="CDS",
+        metavar="STR",
+        help="Feature type to extract from the GTF/GFF3 (default: CDS). "
+             "Common values: CDS, gene, exon.  Ignored unless --gtf is set.",
     )
     p.add_argument(
         "--min-depth",
@@ -126,59 +226,186 @@ def _build_parser():
         default=None,
         metavar="INT",
         help="Maximum site-index distance between paired sites. "
-             "Recommended: set to ~50 for short reads. Default: unlimited.",
+             "Recommended: ~50 for short reads. Default: unlimited.",
     )
     p.add_argument(
         "--n-haplotypes",
         type=int,
         default=2,
         metavar="INT",
-        help="Number of haplotypes to recover (default: 2).",
+        help="Number of haplotypes to recover per region (default: 2).",
     )
     p.add_argument(
-        "--peel-ratio",
+        "--min-sites",
+        type=int,
+        default=2,
+        metavar="INT",
+        help="Skip regions with fewer than this many variant sites (default: 2). "
+             "Relevant primarily when --gtf is used.",
+    )
+    p.add_argument(
+        "--permutations",
+        type=int,
+        default=0,
+        metavar="INT",
+        help="Number of permutations for haplotype support p-value (default: 0 = analytical only). "
+             "Values ≥ 1000 are recommended for reliable estimates.",
+    )
+    p.add_argument(
+        "--max-p",
         type=float,
-        default=0.5,
+        default=None,
         metavar="FLOAT",
-        help="Fraction of evidence removed from the graph after each "
-             "traversal (default: 0.5).",
+        help="Discard haplotypes with p-value above this threshold and stop recovering "
+             "further haplotypes for that region (default: no filter). "
+             "Uses permutation p-value when --permutations > 0, otherwise analytical.",
+    )
+    p.add_argument(
+        "--min-completeness",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="Discard truncated haplotypes whose recovered length is below this fraction "
+             "of the total variant sites in the region (0–1, default: no filter). "
+             "Recovery for that region stops when this threshold is not met.",
     )
     return p
+
+
+def _print_summary(summaries):
+    """Write a per-region summary table to stderr."""
+    sys.stderr.write("\n")
+    sys.stderr.write(
+        f"[summary] {'label':<25}  {'region':<30}  {'sites':>5}  {'haplotypes':>10}  {'best_log10p':>11}\n"
+    )
+    sys.stderr.write("[summary] " + "-" * 90 + "\n")
+    for s in summaries:
+        log10p_str = f"{s['best_log10p']:>11.3f}" if s["best_log10p"] is not None else f"{'—':>11}"
+        hap_str    = f"{s['n_haplotypes']:>10}" if s["n_haplotypes"] > 0 else f"{'—':>10}"
+        sys.stderr.write(
+            f"[summary] {s['label']:<25}  {s['region_str']:<30}  "
+            f"{s['n_sites']:>5}  {hap_str}  {log10p_str}\n"
+        )
 
 
 def main(argv=None):
     args = _build_parser().parse_args(argv)
 
-    print(f"[hansel-haplotype] Loading {args.bam} ...", flush=True)
-    try:
-        h, sites = load_from_bam(
-            args.bam,
-            region=args.region,
-            min_depth=args.min_depth,
-            min_allele_freq=args.min_af,
-            min_mapq=args.min_mapq,
-            min_baseq=args.min_baseq,
-            window=args.window,
+    if args.gtf:
+        # --- GTF mode: one reconstruction per annotated feature ---
+        sys.stderr.write(
+            f"[hansel-haplotype] Parsing {args.feature} features from {args.gtf}\n"
         )
-    except ValueError as exc:
-        print(f"[hansel-haplotype] ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
 
-    print(
-        f"[hansel-haplotype] {len(sites)} variant sites, "
-        f"{h.n_slices} reads\n",
-        flush=True,
-    )
+        # Collect BAM contig names for validation
+        with pysam.AlignmentFile(args.bam, "rb") as bam_fh:
+            bam_contigs = set(bam_fh.references)
 
-    for hap_n in range(1, args.n_haplotypes + 1):
-        path = _greedy_traverse(h, len(sites))
-        seq = "".join(str(s) for s in path)
+        try:
+            regions = parse_gtf(args.gtf, feature_type=args.feature,
+                                bam_contigs=bam_contigs)
+        except ValueError as exc:
+            sys.stderr.write(f"[hansel-haplotype] ERROR: {exc}\n")
+            sys.exit(1)
 
-        print(f">haplotype_{hap_n}  sites={len(path)}")
-        print(seq)
+        sys.stderr.write(
+            f"[hansel-haplotype] {len(regions)} {args.feature} feature(s) to process\n"
+        )
 
-        if hap_n < args.n_haplotypes:
-            _peel(h, path, ratio=args.peel_ratio)
+        summaries = []
+        for region in regions:
+            summary = _reconstruct_region(
+                args.bam, region["region_str"], region["label"], args
+            )
+            summaries.append(summary)
+
+        _print_summary(summaries)
+
+    else:
+        # --- Single-region mode ---
+        region_str = args.region  # None means whole file
+        label = region_str or args.bam
+
+        sys.stderr.write(f"[hansel-haplotype] Loading {args.bam} ...\n")
+        try:
+            h, sites = load_from_bam(
+                args.bam,
+                region=region_str,
+                min_depth=args.min_depth,
+                min_allele_freq=args.min_af,
+                min_mapq=args.min_mapq,
+                min_baseq=args.min_baseq,
+                window=args.window,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"[hansel-haplotype] ERROR: {exc}\n")
+            sys.exit(1)
+
+        n_sites = len(sites)
+        sys.stderr.write(
+            f"[hansel-haplotype] {n_sites} variant sites, {h.n_slices} reads\n\n"
+        )
+
+        original_h = h.copy()
+
+        for hap_n in range(1, args.n_haplotypes + 1):
+            path, probs, min_marginal = generate_path(n_sites, h, original_h)
+
+            if path is None:
+                sys.stderr.write(
+                    f"[hansel-haplotype] No further haplotypes recoverable after {hap_n - 1}.\n"
+                )
+                break
+
+            n_traversed = probs["n_traversed"]
+            truncated = probs["truncated"]
+            completeness = n_traversed / n_sites
+
+            if args.min_completeness is not None and completeness < args.min_completeness:
+                sys.stderr.write(
+                    f"[hansel-haplotype] hap {hap_n}: "
+                    f"completeness={completeness:.2f} < --min-completeness={args.min_completeness}; stopping\n"
+                )
+                break
+
+            scores = score_haplotype(path, original_h, n_permutations=args.permutations)
+
+            hp    = probs["hp_current"]
+            hp_uw = scores["hp_original"]
+
+            p_filter = scores["p_permutation"] if scores["p_permutation"] is not None else scores["p_analytical"]
+
+            if args.max_p is not None and p_filter > args.max_p:
+                sys.stderr.write(
+                    f"[hansel-haplotype] hap {hap_n}: p={p_filter:.4f} > --max-p={args.max_p}; stopping\n"
+                )
+                break
+
+            seq = "".join(str(s) for s in path[1:])
+
+            p_perm_str = (
+                f"  p_permutation={scores['p_permutation']:.4f}"
+                if scores["p_permutation"] is not None else ""
+            )
+            trunc_str = "  TRUNCATED" if truncated else ""
+
+            print(
+                f">haplotype_{hap_n}  sites={n_traversed}/{n_sites}"
+                f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
+                f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
+                f"{p_perm_str}{trunc_str}"
+            )
+            print(seq)
+
+            if truncated:
+                sys.stderr.write(
+                    f"[hansel-haplotype] haplotype {hap_n} truncated at "
+                    f"site {n_traversed}/{n_sites}; stopping\n"
+                )
+                break
+
+            if hap_n < args.n_haplotypes:
+                reweight_hansel_from_path(h, path, min_marginal)
 
 
 if __name__ == "__main__":

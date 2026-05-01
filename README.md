@@ -22,9 +22,11 @@ The package combines two previously separate tools:
 - [Citation](#citation)
 - [Installation](#installation)
 - [Typical workflow](#typical-workflow)
+- [Pipeline workflow with crumbs](#pipeline-workflow-with-crumbs)
 - [Command-line reference](#command-line-reference)
   - [hansel-build](#hansel-build)
   - [hansel-haplotype](#hansel-haplotype)
+  - [hansel-crumbs](#hansel-crumbs)
 - [GTF / GFF3 annotation-driven analysis](#gtf--gff3-annotation-driven-analysis)
 - [Haplotype support scores and filtering](#haplotype-support-scores-and-filtering)
 - [Partial haplotypes and truncation](#partial-haplotypes-and-truncation)
@@ -71,7 +73,7 @@ Editable (development) install:
 pip install -e .
 ```
 
-This installs two command-line entry points: `hansel-build` and `hansel-haplotype`.
+This installs three command-line entry points: `hansel-build`, `hansel-haplotype`, and `hansel-crumbs`.
 
 ---
 
@@ -125,6 +127,45 @@ hansel-haplotype sample.bam --gtf prokka/sample.gff \
 # Inspect the summary table in the log
 grep '\[summary\]' run.log
 ```
+
+---
+
+---
+
+## Pipeline workflow with crumbs
+
+For genome-wide analysis across all annotated features (the typical metagenomics use
+case), building the Hansel graph repeatedly from the BAM for every CDS feature creates
+significant I/O overhead. The **crumbs workflow** separates this into two steps:
+
+1. **Build once** — scan the BAM a single time and write a compact, indexed observation
+   store (the crumbs file).
+2. **Query freely** — reconstruct haplotypes for any region or annotation without
+   re-reading the BAM.
+
+This is especially beneficial when the BAM lives on network or HPC scratch storage,
+when you want to re-run haplotype recovery with different parameters (e.g. `--window`,
+`--n-haplotypes`, `--max-p`), or when processing hundreds of CDS features in one run.
+
+```bash
+# Step 1 — build the crumbs file once (runs as part of your pipeline)
+hansel-crumbs sample.bam sample.crumbs
+
+# Step 2 — reconstruct haplotypes from the crumbs file (BAM not needed)
+hansel-haplotype --crumbs sample.crumbs --gtf prokka/sample.gff > haplotypes.fasta
+
+# Re-run with different parameters at no extra I/O cost
+hansel-haplotype --crumbs sample.crumbs --gtf prokka/sample.gff \
+    --window 50 --permutations 1000 --max-p 0.05 > haplotypes_filtered.fasta
+
+# Query a single region interactively
+hansel-haplotype --crumbs sample.crumbs --region contig_1:1000-5000
+```
+
+The crumbs file is a compact SQLite database. For typical datasets it is
+substantially smaller than the BAM and compresses well. See
+[NOTES_CRUMBS.md](NOTES_CRUMBS.md) for a full description of the file format,
+size estimates, and design trade-offs.
 
 ---
 
@@ -195,9 +236,15 @@ so successive traversals favour different sequences. Results are written to stdo
 
 ```
 hansel-haplotype <bam> [options]
+hansel-haplotype --crumbs <crumbs_file> [options]
 
 Positional:
-  bam               Sorted, indexed BAM file (.bai index must exist alongside)
+  bam               Sorted, indexed BAM file (.bai index must exist alongside).
+                    Omit when using --crumbs.
+
+Input (mutually exclusive with bam):
+  --crumbs FILE     Pre-built crumbs observation store produced by hansel-crumbs.
+                    When supplied, the BAM is not required. Requires --region or --gtf.
 
 Region selection (mutually exclusive):
   --region REGION   Restrict to a samtools-style region, e.g. contig_1:1000-5000
@@ -287,6 +334,45 @@ A per-region summary table is written to **stderr** at the end of a GTF run:
 | `TRUNCATED` | Evidence ran out before the end of the region |
 
 See [NOTES_STATISTICS.md](NOTES_STATISTICS.md) for a full explanation of the scoring method.
+
+---
+
+### `hansel-crumbs`
+
+Scans a BAM file once and writes a compact, indexed SQLite observation store.
+The resulting crumbs file can be queried by `hansel-haplotype --crumbs` for any
+region without further BAM access. Build parameters (depth, allele frequency,
+mapping quality) are stored in the crumbs file as metadata.
+
+Note: the `--window` parameter is **not** applied at build time — it is applied
+per-query so it can be changed freely between runs without rebuilding.
+
+```
+hansel-crumbs <bam> <output> [options]
+
+Positional:
+  bam               Sorted, indexed BAM file (.bai index must exist alongside)
+  output            Destination path for the crumbs SQLite file (e.g. sample.crumbs)
+
+Region selection:
+  --region REGION   Restrict to a samtools-style region. Default: scan the entire file.
+
+Variant filtering:
+  --min-depth INT   Minimum read depth to call a variant site (default: 5)
+  --min-af FLOAT    Minimum per-allele frequency 0–1 (default: 0.01)
+  --min-mapq INT    Minimum read mapping quality (default: 20)
+  --min-baseq INT   Minimum base quality at the pileup column (default: 20)
+```
+
+**Example output:**
+
+```
+[hansel-crumbs] Building crumbs from: sample.bam  region: whole file
+[hansel-crumbs] Variant sites written : 4821
+[hansel-crumbs] Crumbs file           : sample.crumbs
+```
+
+See [NOTES_CRUMBS.md](NOTES_CRUMBS.md) for file format details and size estimates.
 
 ---
 
@@ -465,6 +551,26 @@ for i in range(10):  # ceiling; algorithm stops earlier when graph is exhausted
     reweight_hansel_from_path(hansel_obj, path, min_marginal)
 ```
 
+### Crumbs workflow example
+
+```python
+from hansel_gretel import build_crumbs, load_from_crumbs, generate_path, reweight_hansel_from_path, score_haplotype
+
+# Build the crumbs file once
+n_sites = build_crumbs("sample.bam", "sample.crumbs", min_depth=5, min_allele_freq=0.01)
+print(f"{n_sites} variant sites indexed")
+
+# Later: reconstruct haplotypes from the crumbs file for any region
+hansel_obj, sites = load_from_crumbs("sample.crumbs", region="contig_1:100-900", window=50)
+original = hansel_obj.copy()
+
+path, probs, min_marginal = generate_path(len(sites), hansel_obj, original)
+scores = score_haplotype(path, original)
+seq = "".join(str(s) for s in path[1:])
+print(f">haplotype_1  z={scores['z_score']:.2f}  p={scores['p_analytical']:.4f}")
+print(seq)
+```
+
 ### GTF-driven example
 
 ```python
@@ -598,6 +704,41 @@ traversal towards a different haplotype.
 `ratio` should be the `min_marginal` returned by `generate_path`.
 
 Returns the total number of observation-units removed (float).
+
+---
+
+#### `build_crumbs(bam_path, crumbs_path, region=None, min_depth=5, min_allele_freq=0.01, min_mapq=20, min_baseq=20)`
+
+Scan a BAM file and write a crumbs SQLite observation store.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bam_path` | str | Path to sorted, indexed BAM |
+| `crumbs_path` | str | Destination path for the crumbs file |
+| `region` | str \| None | Samtools region string, or `None` to scan the entire file |
+| `min_depth` | int | Minimum read depth to call a variant site |
+| `min_allele_freq` | float | Minimum per-allele frequency (0–1) |
+| `min_mapq` | int | Minimum read mapping quality |
+| `min_baseq` | int | Minimum base quality at a pileup column |
+
+Returns the number of variant sites written (`int`). Raises `ValueError` if no variant sites are found.
+
+Note: `window` is not a build parameter. It is applied per-query in `load_from_crumbs`.
+
+---
+
+#### `load_from_crumbs(crumbs_path, region, window=None, L=1)`
+
+Build a Hansel co-occurrence graph from a crumbs file for a specific region.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `crumbs_path` | str | Path to a crumbs file produced by `build_crumbs` |
+| `region` | str | Samtools region string, e.g. `"contig_1:100-900"`. Required. |
+| `window` | int \| None | Maximum site-index gap between paired observations |
+| `L` | int | Markov look-back depth (default 1) |
+
+Returns `(hansel_obj, sites)` — the same contract as `load_from_bam`. Raises `ValueError` if no variant sites exist in the crumbs file for the requested region.
 
 ---
 
@@ -737,14 +878,17 @@ hansel_gretel/
     bam.py               BAM loading and variant-site discovery
     algorithm.py         Gretel path generation, reweighting, and scoring
     gtf.py               GTF/GFF3 parser
+    crumbs.py            Pre-built observation store (build and query)
     cli/
         bam_to_hansel.py     hansel-build entry point
         greedy_haplotype.py  hansel-haplotype entry point
+        build_crumbs.py      hansel-crumbs entry point
 tests/
     test_bam.py          Tests for load_from_bam, the full pipeline, and scoring
     test_gtf.py          Tests for the GTF/GFF3 parser
 setup.py
 NOTES_STATISTICS.md      Statistical methodology for haplotype scoring
+NOTES_CRUMBS.md          Crumbs file format, design rationale, and size estimates
 ```
 
 ---

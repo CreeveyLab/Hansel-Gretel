@@ -22,7 +22,7 @@ import sys
 import pysam
 
 from hansel_gretel import (
-    load_from_bam, generate_path, reweight_hansel_from_path,
+    load_from_bam, load_from_crumbs, generate_path, reweight_hansel_from_path,
     parse_gtf, score_haplotype,
 )
 
@@ -31,7 +31,26 @@ from hansel_gretel import (
 # Per-region reconstruction
 # ---------------------------------------------------------------------------
 
-def _reconstruct_region(bam_path, region_str, label, args):
+def _load_region(args, region_str):
+    """Load a Hansel matrix for one region from BAM or crumbs file."""
+    if args.crumbs:
+        return load_from_crumbs(
+            args.crumbs,
+            region=region_str,
+            window=args.window,
+        )
+    return load_from_bam(
+        args.bam,
+        region=region_str,
+        min_depth=args.min_depth,
+        min_allele_freq=args.min_af,
+        min_mapq=args.min_mapq,
+        min_baseq=args.min_baseq,
+        window=args.window,
+    )
+
+
+def _reconstruct_region(region_str, label, args):
     """Run the full Gretel pipeline for one region.
 
     Returns a summary dict:
@@ -40,15 +59,7 @@ def _reconstruct_region(bam_path, region_str, label, args):
     Writes progress to stderr.
     """
     try:
-        h, sites = load_from_bam(
-            bam_path,
-            region=region_str,
-            min_depth=args.min_depth,
-            min_allele_freq=args.min_af,
-            min_mapq=args.min_mapq,
-            min_baseq=args.min_baseq,
-            window=args.window,
-        )
+        h, sites = _load_region(args, region_str)
     except ValueError:
         sys.stderr.write(f"[hansel-haplotype] SKIP {label} ({region_str}): no variant sites\n")
         return {"label": label, "region_str": region_str,
@@ -167,7 +178,21 @@ def _build_parser():
             "for each annotated feature independently."
         ),
     )
-    p.add_argument("bam", help="Sorted, indexed BAM file (.bai index must exist)")
+    p.add_argument(
+        "bam",
+        nargs="?",
+        default=None,
+        help="Sorted, indexed BAM file (.bai index must exist). "
+             "Omit when using --crumbs.",
+    )
+    p.add_argument(
+        "--crumbs",
+        default=None,
+        metavar="FILE",
+        help="Crumbs SQLite file produced by hansel-crumbs.  When supplied, "
+             "the BAM argument is not required and haplotype reconstruction "
+             "reads observations directly from the crumbs file.",
+    )
 
     region_group = p.add_mutually_exclusive_group()
     region_group.add_argument(
@@ -294,15 +319,27 @@ def _print_summary(summaries):
 def main(argv=None):
     args = _build_parser().parse_args(argv)
 
+    if args.crumbs and args.bam:
+        sys.stderr.write("[hansel-haplotype] ERROR: supply either a BAM or --crumbs, not both.\n")
+        sys.exit(1)
+    if not args.crumbs and not args.bam:
+        sys.stderr.write("[hansel-haplotype] ERROR: supply a BAM file or --crumbs.\n")
+        sys.exit(1)
+
     if args.gtf:
         # --- GTF mode: one reconstruction per annotated feature ---
         sys.stderr.write(
             f"[hansel-haplotype] Parsing {args.feature} features from {args.gtf}\n"
         )
 
-        # Collect BAM contig names for validation
-        with pysam.AlignmentFile(args.bam, "rb") as bam_fh:
-            bam_contigs = set(bam_fh.references)
+        # Collect contig names for GFF validation
+        if args.bam:
+            with pysam.AlignmentFile(args.bam, "rb") as bam_fh:
+                bam_contigs = set(bam_fh.references)
+        else:
+            import sqlite3
+            with sqlite3.connect(args.crumbs) as _con:
+                bam_contigs = {r[0] for r in _con.execute("SELECT DISTINCT contig FROM sites")}
 
         try:
             regions = parse_gtf(args.gtf, feature_type=args.feature,
@@ -318,7 +355,7 @@ def main(argv=None):
         summaries = []
         for region in regions:
             summary = _reconstruct_region(
-                args.bam, region["region_str"], region["label"], args
+                region["region_str"], region["label"], args
             )
             summaries.append(summary)
 
@@ -326,20 +363,17 @@ def main(argv=None):
 
     else:
         # --- Single-region mode ---
-        region_str = args.region  # None means whole file
-        label = region_str or args.bam
+        region_str = args.region  # None means whole file (BAM only)
+        source = args.crumbs or args.bam
+        label = region_str or source
 
-        sys.stderr.write(f"[hansel-haplotype] Loading {args.bam} ...\n")
+        if args.crumbs and region_str is None:
+            sys.stderr.write("[hansel-haplotype] ERROR: --crumbs requires --region.\n")
+            sys.exit(1)
+
+        sys.stderr.write(f"[hansel-haplotype] Loading {source} ...\n")
         try:
-            h, sites = load_from_bam(
-                args.bam,
-                region=region_str,
-                min_depth=args.min_depth,
-                min_allele_freq=args.min_af,
-                min_mapq=args.min_mapq,
-                min_baseq=args.min_baseq,
-                window=args.window,
-            )
+            h, sites = _load_region(args, region_str)
         except ValueError as exc:
             sys.stderr.write(f"[hansel-haplotype] ERROR: {exc}\n")
             sys.exit(1)

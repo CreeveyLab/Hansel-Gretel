@@ -28,6 +28,7 @@ setuptools.setup(
         "console_scripts": [
             "hansel-build=hansel_gretel.cli.bam_to_hansel:main",
             "hansel-haplotype=hansel_gretel.cli.greedy_haplotype:main",
+            "hansel-crumbs=hansel_gretel.cli.build_crumbs:main",
         ],
     },
 

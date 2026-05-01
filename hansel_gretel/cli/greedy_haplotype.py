@@ -52,19 +52,62 @@ def _load_region(args, region_str):
     )
 
 
-def _make_filename(label, region_str):
-    """Build a safe FASTA filename from a feature label and region string.
+def _sanitize(s):
+    """Replace filesystem-unsafe characters and collapse runs of underscores."""
+    s = re.sub(r'[^\w\-]', '_', s)
+    return re.sub(r'_+', '_', s).strip('_')
 
-    Format: ``{safe_label}__{contig}_{start}-{end}.fasta``
 
-    The label is sanitised by replacing any character that is not a word
-    character or hyphen with an underscore and collapsing runs of underscores.
-    The region colon separator is replaced with an underscore so the filename
-    is safe on all platforms.
+def _make_filename(region):
+    """Build a safe FASTA filename from a GFF region dict.
+
+    Format (with gene name):    ``{unique_id}__{gene_name}__{contig}_{start}-{end}.fasta``
+    Format (without gene name): ``{unique_id}__{contig}_{start}-{end}.fasta``
+
+    The unique ID is taken from the ``ID`` attribute (GFF3) or ``gene_id``
+    (GTF) — fields that are always present.  The gene name is appended when
+    available from ``Name`` / ``gene`` (GFF3) or ``gene_name`` (GTF).
+    All components are sanitised so the filename is safe on all platforms.
     """
-    safe_label = re.sub(r'[^\w\-]', '_', label)
-    safe_label = re.sub(r'_+', '_', safe_label).strip('_')
-    safe_region = region_str.replace(':', '_')
+    attrs = region.get("attrs", {})
+    region_str = region["region_str"]
+
+    # --- unique ID ---
+    uid = (
+        attrs.get("gene_id")        # GTF
+        or attrs.get("transcript_id")  # GTF fallback
+        or attrs.get("ID")          # GFF3
+        or region["label"]          # last resort
+    )
+    # Strip tool-added prefixes (e.g. Prokka writes "cds_PROKKA_00001")
+    for prefix in ("cds_", "gene_", "rna_", "CDS:", "gene:"):
+        if uid.lower().startswith(prefix.lower()):
+            uid = uid[len(prefix):]
+            break
+
+    # --- gene name (optional) ---
+    gene_name = (
+        attrs.get("gene_name")   # GTF
+        or attrs.get("Name")     # GFF3
+        or attrs.get("gene")     # GFF3 alternative
+    )
+    # Suppress if it duplicates the ID (some tools echo the ID as the name)
+    if gene_name and gene_name == uid:
+        gene_name = None
+
+    # --- assemble ---
+    safe_region = region_str.replace(":", "_")
+    parts = [_sanitize(uid)]
+    if gene_name:
+        parts.append(_sanitize(gene_name))
+    parts.append(safe_region)
+    return "__".join(parts) + ".fasta"
+
+
+def _make_filename_simple(label, region_str):
+    """Filename for single-region mode where no GFF attrs are available."""
+    safe_label = _sanitize(label)
+    safe_region = region_str.replace(":", "_")
     return f"{safe_label}__{safe_region}.fasta"
 
 
@@ -506,7 +549,7 @@ def main(argv=None):
         summaries = []
         for region in regions:
             if args.outdir:
-                fname = _make_filename(region["label"], region["region_str"])
+                fname = _make_filename(region)
                 fpath = os.path.join(args.outdir, fname)
                 with open(fpath, "w") as fh:
                     summary = _reconstruct_region(
@@ -542,7 +585,7 @@ def main(argv=None):
 
         if args.outdir:
             os.makedirs(args.outdir, exist_ok=True)
-            fname = _make_filename(label, region_str) if region_str else "haplotypes.fasta"
+            fname = _make_filename_simple(label, region_str) if region_str else "haplotypes.fasta"
             fpath = os.path.join(args.outdir, fname)
             with open(fpath, "w") as fh:
                 _reconstruct_region(region_str, label, args, output_fh=fh)

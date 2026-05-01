@@ -26,7 +26,7 @@ import pysam
 from hansel_gretel import (
     load_from_bam, load_from_crumbs, generate_path, reweight_hansel_from_path,
     parse_gtf, filter_by_ids, filter_by_attr, filter_by_table, score_haplotype,
-    count_decisive_reads, NoVariantSites,
+    count_decisive_reads, detect_breakpoints, extract_segment_hansel, NoVariantSites,
 )
 
 
@@ -232,6 +232,80 @@ def _build_full_seq(path, sites, consensus, region_str):
     return seq.decode("ascii")
 
 
+def _build_segment_seq(path, seg_sites, all_sites, consensus, region_str):
+    """Build a full-region sequence for one segment of a multi-segment reconstruction.
+
+    Identical to ``_build_full_seq`` for non-variant positions (consensus fill,
+    uncovered positions stay ``'N'``).  At variant positions the logic differs:
+
+    * Sites belonging to **this** segment that were traversed → path allele.
+    * All other variant positions (other segments, or untraversed tail of this
+      segment) → ``'N'``, indicating no phasing information from this path.
+
+    Parameters
+    ----------
+    path : list
+        Path as returned by ``generate_path`` for this segment's sub-Hansel;
+        sentinel at index 0, alleles at indices 1..n_traversed.
+    seg_sites : list of dict
+        Variant-site catalogue for this segment only (subset of *all_sites*).
+    all_sites : list of dict
+        Full variant-site catalogue for the entire region.
+    consensus : dict
+        Per-position consensus — same format as ``_build_full_seq``.
+    region_str : str or None
+        Samtools-style region string for the full region.
+
+    Returns
+    -------
+    str
+        Full-length nucleotide sequence with segment alleles and Ns elsewhere.
+    """
+    if not consensus or not region_str or ":" not in region_str:
+        return "".join(str(s) for s in path[1:])
+    try:
+        contig, coords = region_str.split(":", 1)
+        start_str, end_str = coords.split("-", 1)
+        r_start = int(start_str) - 1
+        r_end   = int(end_str)
+    except (ValueError, AttributeError):
+        return "".join(str(s) for s in path[1:])
+
+    region_len = r_end - r_start
+    if region_len <= 0:
+        return "".join(str(s) for s in path[1:])
+
+    if contig in consensus and isinstance(consensus[contig], dict):
+        pos_to_base = consensus[contig]
+    else:
+        pos_to_base = consensus
+
+    # Fill consensus at non-variant positions
+    seq = bytearray(b'N' * region_len)
+    for ref_pos, base in pos_to_base.items():
+        i = ref_pos - r_start
+        if 0 <= i < region_len:
+            seq[i] = ord(base)
+
+    # Overwrite ALL variant positions with N (other segments unknown)
+    for site in all_sites:
+        i = site["ref_pos"] - r_start
+        if 0 <= i < region_len:
+            seq[i] = ord('N')
+
+    # Fill this segment's traversed alleles
+    for site_idx in range(len(path) - 1):
+        if site_idx >= len(seg_sites):
+            break
+        ref_pos = seg_sites[site_idx]["ref_pos"]
+        allele  = str(path[site_idx + 1])
+        i = ref_pos - r_start
+        if 0 <= i < region_len:
+            seq[i] = ord(allele)
+
+    return seq.decode("ascii")
+
+
 def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
     """Run the full Gretel pipeline for one region.
 
@@ -294,98 +368,132 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
                 "n_sites": n_sites, "n_haplotypes": 0, "n_reads": h.n_slices,
                 "best_log10p": None}
 
+    segments = detect_breakpoints(h, n_sites)
+    n_segs = len(segments)
+    is_multi = n_segs > 1
+
     sys.stderr.write(
         f"[hansel-haplotype] {label} ({region_str}): "
-        f"{n_sites} sites, {h.n_slices} reads\n"
+        f"{n_sites} sites, {h.n_slices} reads"
+        + (f", {n_segs} disconnected segments" if is_multi else "")
+        + "\n"
     )
 
     original_h = h.copy()
-    n_recovered = 0
+    n_total_recovered = 0
     best_log10p = None
     out = output_fh or sys.stdout
 
-    print(f"\n# region={region_str} label={label} sites={n_sites}", file=out)
+    print(
+        f"\n# region={region_str} label={label} sites={n_sites}"
+        + (f" segments={n_segs}" if is_multi else ""),
+        file=out,
+    )
 
-    for hap_n in range(1, args.n_haplotypes + 1):
-        path, probs, min_marginal = generate_path(n_sites, h, original_h)
+    for seg_idx, (seg_start, seg_end) in enumerate(segments):
+        n_seg_sites = seg_end - seg_start + 1
+        seg_sites = sites[seg_start - 1 : seg_end]   # 0-indexed slice
 
-        if path is None:
-            sys.stderr.write(
-                f"[hansel-haplotype] {label}: no further haplotypes after {n_recovered}\n"
+        if is_multi:
+            work_h = extract_segment_hansel(original_h, seg_start, seg_end, n_sites)
+            orig_h = work_h.copy()
+        else:
+            work_h = h
+            orig_h = original_h
+
+        seg_n_recovered = 0
+
+        for hap_n in range(1, args.n_haplotypes + 1):
+            path, probs, min_marginal = generate_path(n_seg_sites, work_h, orig_h)
+
+            if path is None:
+                sys.stderr.write(
+                    f"[hansel-haplotype] {label}"
+                    + (f" seg {seg_idx+1}/{n_segs}" if is_multi else "")
+                    + f": no further haplotypes after {seg_n_recovered}\n"
+                )
+                break
+
+            n_traversed = probs["n_traversed"]
+            truncated = probs["truncated"]
+            completeness = n_traversed / n_seg_sites
+
+            if args.min_completeness is not None and completeness < args.min_completeness:
+                sys.stderr.write(
+                    f"[hansel-haplotype] {label} hap {hap_n}"
+                    + (f" seg {seg_idx+1}/{n_segs}" if is_multi else "")
+                    + f": completeness={completeness:.2f} < --min-completeness={args.min_completeness}; stopping\n"
+                )
+                break
+
+            scores = score_haplotype(path, orig_h, n_permutations=args.permutations)
+            hp    = probs["hp_current"]
+            hp_uw = scores["hp_original"]
+
+            p_filter = (
+                scores["p_permutation"] if scores["p_permutation"] is not None
+                else scores["p_analytical"]
             )
-            break
 
-        n_traversed = probs["n_traversed"]
-        truncated = probs["truncated"]
-        completeness = n_traversed / n_sites
+            if args.max_p is not None and p_filter > args.max_p:
+                sys.stderr.write(
+                    f"[hansel-haplotype] {label} hap {hap_n}"
+                    + (f" seg {seg_idx+1}/{n_segs}" if is_multi else "")
+                    + f": p={p_filter:.4f} > --max-p={args.max_p}; stopping\n"
+                )
+                break
 
-        # Stop if the path is too incomplete
-        if args.min_completeness is not None and completeness < args.min_completeness:
-            sys.stderr.write(
-                f"[hansel-haplotype] {label} hap {hap_n}: "
-                f"completeness={completeness:.2f} < --min-completeness={args.min_completeness}; stopping\n"
+            if best_log10p is None or hp_uw > best_log10p:
+                best_log10p = hp_uw
+
+            if is_multi:
+                seq = _build_segment_seq(path, seg_sites, sites, consensus, region_str)
+            else:
+                seq = _build_full_seq(path, sites, consensus, region_str)
+
+            if strand == "-":
+                seq = _revcomp(seq)
+
+            decisive = count_decisive_reads(path, orig_h)
+
+            p_perm_str = (
+                f"  p_permutation={scores['p_permutation']:.4f}"
+                if scores["p_permutation"] is not None else ""
             )
-            break
+            trunc_str  = "  TRUNCATED" if truncated else ""
+            strand_str = f"  strand={strand}"
+            seg_str    = f"  segment={seg_idx+1}/{n_segs}" if is_multi else ""
 
-        scores = score_haplotype(path, original_h, n_permutations=args.permutations)
-
-        hp = probs["hp_current"]
-        hp_uw = scores["hp_original"]
-
-        # Choose the p-value to filter on (permutation takes precedence if available)
-        p_filter = scores["p_permutation"] if scores["p_permutation"] is not None else scores["p_analytical"]
-
-        if args.max_p is not None and p_filter > args.max_p:
-            sys.stderr.write(
-                f"[hansel-haplotype] {label} hap {hap_n}: "
-                f"p={p_filter:.4f} > --max-p={args.max_p}; stopping\n"
+            print(
+                f">{label}|haplotype_{hap_n}  region={region_str}{strand_str}"
+                f"{seg_str}"
+                f"  sites={n_traversed}/{n_seg_sites}"
+                f"  decisive_reads={decisive}"
+                f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
+                f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
+                f"{p_perm_str}{trunc_str}",
+                file=out,
             )
-            break
+            print(seq, file=out)
+            n_total_recovered += 1
+            seg_n_recovered += 1
 
-        if best_log10p is None or hp_uw > best_log10p:
-            best_log10p = hp_uw
+            if truncated:
+                sys.stderr.write(
+                    f"[hansel-haplotype] {label}"
+                    + (f" seg {seg_idx+1}/{n_segs}" if is_multi else "")
+                    + f": haplotype {hap_n} truncated at site {n_traversed}/{n_seg_sites}; stopping segment\n"
+                )
+                break
 
-        seq = _build_full_seq(path, sites, consensus, region_str)
-        if strand == "-":
-            seq = _revcomp(seq)
-
-        decisive = count_decisive_reads(path, original_h)
-
-        # Build FASTA header
-        p_perm_str = (
-            f"  p_permutation={scores['p_permutation']:.4f}"
-            if scores["p_permutation"] is not None else ""
-        )
-        trunc_str = "  TRUNCATED" if truncated else ""
-        strand_str = f"  strand={strand}"
-
-        print(
-            f">{label}|haplotype_{hap_n}  region={region_str}{strand_str}"
-            f"  sites={n_traversed}/{n_sites}"
-            f"  decisive_reads={decisive}"
-            f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
-            f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
-            f"{p_perm_str}{trunc_str}",
-            file=out,
-        )
-        print(seq, file=out)
-        n_recovered += 1
-
-        if truncated:
-            sys.stderr.write(
-                f"[hansel-haplotype] {label}: haplotype {hap_n} truncated at "
-                f"site {n_traversed}/{n_sites}; stopping region\n"
-            )
-            break
-
-        if hap_n < args.n_haplotypes:
-            reweight_hansel_from_path(h, path, min_marginal)
+            if hap_n < args.n_haplotypes:
+                reweight_hansel_from_path(work_h, path, min_marginal)
 
     return {
         "label":        label,
         "region_str":   region_str,
         "n_sites":      n_sites,
-        "n_haplotypes": n_recovered,
+        "n_haplotypes": n_total_recovered,
         "n_reads":      h.n_slices,
         "best_log10p":  best_log10p,
     }

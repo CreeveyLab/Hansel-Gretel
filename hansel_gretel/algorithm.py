@@ -3,6 +3,8 @@ import random
 import sys
 from math import log10
 
+from .hansel import Hansel
+
 
 def reweight_hansel_from_path(hansel, path, ratio):
     """
@@ -288,3 +290,98 @@ def score_haplotype(path, original_hansel, n_permutations=0):
         result["p_permutation"] = (n_extreme + 1) / (n_permutations + 1)
 
     return result
+
+
+def detect_breakpoints(hansel, n_sites):
+    """Find connected segments separated by gaps in read coverage.
+
+    A breakpoint exists between consecutive 1-based positions i and i+1 when
+    no pairwise observations link those positions (i.e. no read spanned both).
+
+    Parameters
+    ----------
+    hansel : Hansel
+        The (possibly reweighted) Hansel graph to inspect.
+    n_sites : int
+        Total number of variant sites in the region.
+
+    Returns
+    -------
+    list of (int, int)
+        Ordered list of ``(seg_start, seg_end)`` tuples in 1-based Hansel
+        position coordinates (inclusive).  Always contains at least one entry.
+    """
+    segments = []
+    seg_start = 1
+
+    for i in range(1, n_sites):
+        if hansel[:, :, i, i + 1].sum() < 0.5:
+            segments.append((seg_start, i))
+            seg_start = i + 1
+
+    segments.append((seg_start, n_sites))
+    return segments
+
+
+def extract_segment_hansel(full_hansel, seg_start, seg_end, n_total_sites):
+    """Extract a sub-Hansel matrix for one connected segment.
+
+    Copies all pairwise observations from *full_hansel* that fall within the
+    half-open position range [seg_start, seg_end] (1-based, inclusive) into a
+    freshly allocated Hansel of size ``seg_end - seg_start + 1``.
+
+    For non-terminal segments (``seg_end < n_total_sites``), synthetic sentinel
+    observations are added at the segment's last position, proportional to the
+    marginal allele counts at that position in the full graph.  Without these,
+    ``generate_path`` cannot complete a traversal to the end of the segment.
+
+    Parameters
+    ----------
+    full_hansel : Hansel
+        The full-region Hansel graph (unmodified copy recommended).
+    seg_start : int
+        First site of the segment (1-based Hansel position).
+    seg_end : int
+        Last site of the segment (1-based Hansel position, inclusive).
+    n_total_sites : int
+        Total number of variant sites in the full region.
+
+    Returns
+    -------
+    Hansel
+        New Hansel matrix sized for this segment only.
+    """
+    n_seg = seg_end - seg_start + 1
+    sub_h = Hansel.init_matrix(full_hansel.symbols, full_hansel.unsymbols, n_seg)
+    sub_h.L = full_hansel.L
+
+    # For the terminal segment include the sentinel column (seg_end+1 in full
+    # matrix → n_seg+1 in sub_h) so that generate_path can complete a path.
+    j_limit = seg_end + 1 if seg_end == n_total_sites else seg_end
+
+    for i in range(seg_start, seg_end + 1):
+        for j in range(i, j_limit + 1):
+            li = i - seg_start + 1
+            lj = j - seg_start + 1
+            sub_h[:, :, li, lj] = full_hansel[:, :, i, j]
+
+    # Non-terminal segment: synthesise sentinels so generate_path can finish.
+    # We cannot use get_counts_at(seg_end) because that checks forward edges
+    # (seg_end → seg_end+1) which don't exist at a coverage gap.  Instead,
+    # derive the allele counts at the segment's last position from incoming
+    # edges already copied into sub_h (the Hansel matrix is upper-triangular
+    # so allele_b is the column index in sub_h[:, b, :n_seg, n_seg]).
+    if seg_end < n_total_sites:
+        n_pos = n_seg  # 1-based last local position in sub_h
+        sentinel_idx = sub_h.symbols_d['_']
+        for b_str, b_idx in sub_h.symbols_d.items():
+            if b_str in sub_h.unsymbols:
+                continue
+            # Sum of all observations where allele b appears at position n_pos
+            # (arriving from any earlier position in this segment)
+            count = float(sub_h[:, b_idx, :n_pos, n_pos].sum())
+            if count < 0.5:
+                continue
+            sub_h[b_idx, sentinel_idx, n_pos, n_pos + 1] += count
+
+    return sub_h

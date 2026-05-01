@@ -63,6 +63,18 @@ def _load_region(args, region_str):
     )
 
 
+def _count_reads(args, region_str):
+    """Return the number of mapped reads covering *region_str*.
+
+    Uses a direct BAM fetch in BAM mode.  In crumbs mode the BAM is not
+    available, so 0 is returned.
+    """
+    if not args.bam:
+        return 0
+    with pysam.AlignmentFile(args.bam, "rb") as bam:
+        return bam.count(region=region_str, read_callback="nofilter")
+
+
 _COMP = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
 
 
@@ -244,11 +256,13 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
         seq = _build_full_seq(["_"], [], exc.consensus, region_str)
         all_n = not seq or all(b == "N" for b in seq)
         if not all_n:
+            n_reads = _count_reads(args, region_str)
             if strand == "-":
                 seq = _revcomp(seq)
             sys.stderr.write(
                 f"[hansel-haplotype] {label} ({region_str}): "
-                f"no variant sites — emitting consensus as single haplotype\n"
+                f"no variant sites — emitting consensus as single haplotype "
+                f"({n_reads} reads)\n"
             )
             print(f"\n# region={region_str} label={label} sites=0", file=out)
             print(
@@ -258,16 +272,17 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
             )
             print(seq, file=out)
             return {"label": label, "region_str": region_str,
-                    "n_sites": 0, "n_haplotypes": 1, "best_log10p": None}
+                    "n_sites": 0, "n_haplotypes": 1, "n_reads": n_reads,
+                    "best_log10p": None}
         sys.stderr.write(
             f"[hansel-haplotype] SKIP {label} ({region_str}): no variant sites, no coverage\n"
         )
         return {"label": label, "region_str": region_str,
-                "n_sites": 0, "n_haplotypes": 0, "best_log10p": None}
+                "n_sites": 0, "n_haplotypes": 0, "n_reads": 0, "best_log10p": None}
     except ValueError:
         sys.stderr.write(f"[hansel-haplotype] SKIP {label} ({region_str}): no variant sites\n")
         return {"label": label, "region_str": region_str,
-                "n_sites": 0, "n_haplotypes": 0, "best_log10p": None}
+                "n_sites": 0, "n_haplotypes": 0, "n_reads": 0, "best_log10p": None}
 
     n_sites = len(sites)
     if n_sites < args.min_sites:
@@ -276,7 +291,8 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
             f"only {n_sites} variant site(s) (--min-sites={args.min_sites})\n"
         )
         return {"label": label, "region_str": region_str,
-                "n_sites": n_sites, "n_haplotypes": 0, "best_log10p": None}
+                "n_sites": n_sites, "n_haplotypes": 0, "n_reads": h.n_slices,
+                "best_log10p": None}
 
     sys.stderr.write(
         f"[hansel-haplotype] {label} ({region_str}): "
@@ -367,6 +383,7 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
         "region_str":   region_str,
         "n_sites":      n_sites,
         "n_haplotypes": n_recovered,
+        "n_reads":      h.n_slices,
         "best_log10p":  best_log10p,
     }
 
@@ -579,26 +596,27 @@ def _build_parser():
 def _write_summary_tsv(summaries, path):
     """Write the per-region summary as a TSV file."""
     with open(path, "w") as fh:
-        fh.write("label\tregion\tn_sites\tn_haplotypes\tbest_log10p\n")
+        fh.write("label\tregion\tn_sites\tn_reads\tn_haplotypes\tbest_log10p\n")
         for s in summaries:
             log10p = f"{s['best_log10p']:.3f}" if s["best_log10p"] is not None else ""
             fh.write(f"{s['label']}\t{s['region_str']}\t{s['n_sites']}\t"
-                     f"{s['n_haplotypes']}\t{log10p}\n")
+                     f"{s.get('n_reads', 0)}\t{s['n_haplotypes']}\t{log10p}\n")
 
 
 def _print_summary(summaries):
     """Write a per-region summary table to stderr."""
     sys.stderr.write("\n")
     sys.stderr.write(
-        f"[summary] {'label':<25}  {'region':<30}  {'sites':>5}  {'haplotypes':>10}  {'best_log10p':>11}\n"
+        f"[summary] {'label':<25}  {'region':<30}  {'sites':>5}  {'reads':>6}  {'haplotypes':>10}  {'best_log10p':>11}\n"
     )
-    sys.stderr.write("[summary] " + "-" * 90 + "\n")
+    sys.stderr.write("[summary] " + "-" * 100 + "\n")
     for s in summaries:
         log10p_str = f"{s['best_log10p']:>11.3f}" if s["best_log10p"] is not None else f"{'—':>11}"
         hap_str    = f"{s['n_haplotypes']:>10}" if s["n_haplotypes"] > 0 else f"{'—':>10}"
+        reads_str  = f"{s.get('n_reads', 0):>6}"
         sys.stderr.write(
             f"[summary] {s['label']:<25}  {s['region_str']:<30}  "
-            f"{s['n_sites']:>5}  {hap_str}  {log10p_str}\n"
+            f"{s['n_sites']:>5}  {reads_str}  {hap_str}  {log10p_str}\n"
         )
 
 

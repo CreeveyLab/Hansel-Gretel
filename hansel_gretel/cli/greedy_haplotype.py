@@ -62,6 +62,36 @@ def _load_region(args, region_str):
     )
 
 
+_COMP = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
+
+
+def _revcomp(seq):
+    """Return the reverse complement of a nucleotide string."""
+    return seq.translate(_COMP)[::-1]
+
+
+def _parse_region_strand(region_str):
+    """Return (normalised_region_str, strand) for a samtools-style region.
+
+    If the user supplies reversed coordinates (start > end), the coordinates
+    are swapped to produce a valid forward query and strand is set to ``'-'``.
+    Otherwise the region_str is returned unchanged and strand is ``'+'``.
+    """
+    if not region_str or ":" not in region_str:
+        return region_str, "+"
+    contig, coords = region_str.split(":", 1)
+    if "-" not in coords:
+        return region_str, "+"
+    try:
+        s_str, e_str = coords.split("-", 1)
+        s, e = int(s_str), int(e_str)
+    except ValueError:
+        return region_str, "+"
+    if s > e:
+        return f"{contig}:{e}-{s}", "-"
+    return region_str, "+"
+
+
 def _sanitize(s):
     """Replace filesystem-unsafe characters and collapse runs of underscores."""
     s = re.sub(r'[^\w\-]', '_', s)
@@ -189,13 +219,20 @@ def _build_full_seq(path, sites, consensus, region_str):
     return seq.decode("ascii")
 
 
-def _reconstruct_region(region_str, label, args, output_fh=None):
+def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
     """Run the full Gretel pipeline for one region.
 
     Returns a summary dict:
         label, region_str, n_sites, n_haplotypes, best_log10p
     Prints FASTA records to stdout.
     Writes progress to stderr.
+
+    Parameters
+    ----------
+    strand : str
+        ``'+'`` (default) or ``'-'``.  When ``'-'``, each recovered sequence
+        is reverse-complemented before output so that it reads 5'→3' on the
+        annotated strand.
     """
     try:
         h, sites, consensus = _load_region(args, region_str)
@@ -265,6 +302,8 @@ def _reconstruct_region(region_str, label, args, output_fh=None):
             best_log10p = hp_uw
 
         seq = _build_full_seq(path, sites, consensus, region_str)
+        if strand == "-":
+            seq = _revcomp(seq)
 
         # Build FASTA header
         p_perm_str = (
@@ -272,9 +311,10 @@ def _reconstruct_region(region_str, label, args, output_fh=None):
             if scores["p_permutation"] is not None else ""
         )
         trunc_str = "  TRUNCATED" if truncated else ""
+        strand_str = f"  strand={strand}"
 
         print(
-            f">{label}|haplotype_{hap_n}  region={region_str}"
+            f">{label}|haplotype_{hap_n}  region={region_str}{strand_str}"
             f"  sites={n_traversed}/{n_sites}"
             f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
             f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
@@ -626,18 +666,20 @@ def main(argv=None):
 
         summaries = []
         for region in regions:
+            strand = region.get("strand", "+") or "+"
             if args.outdir:
                 fname = _make_filename(region)
                 fpath = os.path.join(args.outdir, fname)
                 with open(fpath, "w") as fh:
                     summary = _reconstruct_region(
-                        region["region_str"], region["label"], args, output_fh=fh
+                        region["region_str"], region["label"], args,
+                        output_fh=fh, strand=strand,
                     )
                 if summary["n_haplotypes"] > 0:
                     sys.stderr.write(f"[hansel-haplotype] Written: {fpath}\n")
             else:
                 summary = _reconstruct_region(
-                    region["region_str"], region["label"], args
+                    region["region_str"], region["label"], args, strand=strand,
                 )
             summaries.append(summary)
 
@@ -653,11 +695,20 @@ def main(argv=None):
         # --- Single-region mode ---
         region_str = args.region  # None means whole file (BAM only)
         source = args.crumbs or args.bam
-        label = region_str or source
 
         if args.crumbs and region_str is None:
             sys.stderr.write("[hansel-haplotype] ERROR: --crumbs requires --region.\n")
             sys.exit(1)
+
+        # Detect reversed coordinates (start > end) as a minus-strand signal.
+        region_str, strand = _parse_region_strand(region_str)
+        if strand == "-":
+            sys.stderr.write(
+                f"[hansel-haplotype] Reversed coordinates detected: "
+                f"treating as minus strand, normalised region to {region_str}\n"
+            )
+
+        label = region_str or source
 
         sys.stderr.write(f"[hansel-haplotype] Loading {source} ...\n")
 
@@ -666,10 +717,10 @@ def main(argv=None):
             fname = _make_filename_simple(label, region_str) if region_str else "haplotypes.fasta"
             fpath = os.path.join(args.outdir, fname)
             with open(fpath, "w") as fh:
-                _reconstruct_region(region_str, label, args, output_fh=fh)
+                _reconstruct_region(region_str, label, args, output_fh=fh, strand=strand)
             sys.stderr.write(f"[hansel-haplotype] Written: {fpath}\n")
         else:
-            _reconstruct_region(region_str, label, args)
+            _reconstruct_region(region_str, label, args, strand=strand)
 
 
 if __name__ == "__main__":

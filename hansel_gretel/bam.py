@@ -21,6 +21,26 @@ import pysam
 from .hansel import Hansel
 
 
+class NoVariantSites(ValueError):
+    """Raised when a region has reads but no detectable variant sites.
+
+    Unlike a plain ValueError, this exception carries the consensus sequence
+    so callers can still emit the single invariant haplotype rather than
+    silently skipping the region.
+
+    Attributes
+    ----------
+    consensus : dict
+        The majority-base consensus in the same format as returned by
+        ``load_from_bam`` — either ``{contig: {ref_pos: base}}`` (BAM mode)
+        or ``{ref_pos: base}`` (crumbs mode).
+    """
+
+    def __init__(self, message, consensus):
+        super().__init__(message)
+        self.consensus = consensus
+
+
 # The fixed DNA alphabet used for BAM-derived observations.
 # "_" is the sentinel required by generate_path / reweight_hansel_from_path;
 # it is never emitted from pileup but must exist in symbols_d.
@@ -303,11 +323,12 @@ def load_from_bam(bam_path, region=None, min_depth=5, min_allele_freq=0.01,
         bam_path, region, min_depth, min_allele_freq, min_mapq, min_baseq
     )
     if not sites:
-        raise ValueError(
+        raise NoVariantSites(
             "No variant sites found in '{}' (region={!r}) with the given "
             "filters.  Try lowering min_depth or min_allele_freq.".format(
                 bam_path, region
-            )
+            ),
+            consensus=consensus,
         )
 
     # --- Initialise Hansel matrix ---

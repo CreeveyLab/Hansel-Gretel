@@ -32,7 +32,8 @@ from collections import defaultdict
 
 import pysam
 
-from .bam import _discover_variant_sites, _get_allele_at, _DNA_SYMBOLS, _DNA_UNSYMBOLS
+from .bam import (_discover_variant_sites, _get_allele_at,
+                  _DNA_SYMBOLS, _DNA_UNSYMBOLS, NoVariantSites)
 from .hansel import Hansel
 
 
@@ -154,8 +155,24 @@ def load_from_crumbs(crumbs_path, region, window=None, L=1):
         ).fetchall()
 
         if not rows:
-            raise ValueError(
-                "No variant sites in crumbs file for region {!r}.".format(region)
+            # Fetch consensus for the region so callers can emit the invariant sequence.
+            consensus = {}
+            try:
+                seq_row = con.execute(
+                    "SELECT seq FROM consensus_seq WHERE contig = ?", (contig,)
+                ).fetchone()
+                if seq_row:
+                    region_bytes = seq_row[0][start:stop]
+                    consensus = {
+                        start + i: chr(b)
+                        for i, b in enumerate(region_bytes)
+                        if b != ord('N')
+                    }
+            except sqlite3.OperationalError:
+                pass  # old crumbs file without consensus_seq table
+            raise NoVariantSites(
+                "No variant sites in crumbs file for region {!r}.".format(region),
+                consensus=consensus,
             )
 
         global_ids = [r[0] for r in rows]

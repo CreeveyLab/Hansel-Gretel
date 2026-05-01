@@ -26,6 +26,7 @@ import pysam
 from hansel_gretel import (
     load_from_bam, load_from_crumbs, generate_path, reweight_hansel_from_path,
     parse_gtf, filter_by_ids, filter_by_attr, filter_by_table, score_haplotype,
+    NoVariantSites,
 )
 
 
@@ -236,6 +237,33 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
     """
     try:
         h, sites, consensus = _load_region(args, region_str)
+    except NoVariantSites as exc:
+        # Region has coverage but no detectable variation — the consensus IS
+        # the single haplotype.  Output it rather than silently skipping.
+        out = output_fh or sys.stdout
+        seq = _build_full_seq(["_"], [], exc.consensus, region_str)
+        all_n = not seq or all(b == "N" for b in seq)
+        if not all_n:
+            if strand == "-":
+                seq = _revcomp(seq)
+            sys.stderr.write(
+                f"[hansel-haplotype] {label} ({region_str}): "
+                f"no variant sites — emitting consensus as single haplotype\n"
+            )
+            print(f"\n# region={region_str} label={label} sites=0", file=out)
+            print(
+                f">{label}|haplotype_1  region={region_str}  strand={strand}"
+                f"  sites=0/0  consensus_only",
+                file=out,
+            )
+            print(seq, file=out)
+            return {"label": label, "region_str": region_str,
+                    "n_sites": 0, "n_haplotypes": 1, "best_log10p": None}
+        sys.stderr.write(
+            f"[hansel-haplotype] SKIP {label} ({region_str}): no variant sites, no coverage\n"
+        )
+        return {"label": label, "region_str": region_str,
+                "n_sites": 0, "n_haplotypes": 0, "best_log10p": None}
     except ValueError:
         sys.stderr.write(f"[hansel-haplotype] SKIP {label} ({region_str}): no variant sites\n")
         return {"label": label, "region_str": region_str,

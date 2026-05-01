@@ -5,9 +5,31 @@ region descriptors that can be fed directly to :func:`hansel_gretel.load_from_ba
 
 Both GTF (ENSEMBL / Prokka ``--kingdom eukaryota``) and GFF3 (Prokka default,
 DRAM, NCBI RefSeq) attribute styles are supported and detected automatically.
+
+Post-parsing filters
+--------------------
+Three standalone filter functions operate on the list returned by
+:func:`parse_gtf` and can be stacked in any combination:
+
+- :func:`filter_by_ids`   — keep only features whose ID/label is in a supplied set
+- :func:`filter_by_attr`  — keep features matching one or more attribute expressions
+- :func:`filter_by_table` — join against an external annotation TSV and filter
+
+Attribute filter expression syntax (used by both :func:`filter_by_attr` and
+the ``annotation_filter`` parameter of :func:`filter_by_table`)::
+
+    key              feature must have this attribute (any value)
+    key=value        exact string match
+    key!=value       string inequality
+    key~pattern      case-insensitive substring match
+    key>N            numerical greater-than  (falls back to lexicographic)
+    key<N            numerical less-than
+    key>=N           numerical greater-than-or-equal
+    key<=N           numerical less-than-or-equal
 """
 
-import sys
+import csv
+import re
 import warnings
 
 
@@ -195,3 +217,179 @@ def parse_gtf(gtf_path, feature_type="CDS", bam_contigs=None):
             )
 
     return regions
+
+
+# ---------------------------------------------------------------------------
+# Post-parsing filters
+# ---------------------------------------------------------------------------
+
+def filter_by_ids(regions, ids):
+    """Keep only features whose identifier matches any entry in *ids*.
+
+    The match is attempted against the feature's ``label`` and against the
+    values of the ``ID``, ``Name``, ``gene``, ``gene_id``, ``gene_name``,
+    ``transcript_id``, and ``product`` attributes (whichever are present).
+
+    Parameters
+    ----------
+    regions : list of dict
+        Region list as returned by :func:`parse_gtf`.
+    ids : str, list, or set
+        A path to a plain-text file (one identifier per line), or a
+        collection of identifier strings.
+
+    Returns
+    -------
+    list of dict
+        Filtered subset of *regions*, preserving order.
+    """
+    if isinstance(ids, str):
+        with open(ids) as fh:
+            id_set = {line.strip() for line in fh if line.strip() and not line.startswith("#")}
+    else:
+        id_set = set(ids)
+
+    _ID_KEYS = ("ID", "Name", "gene", "gene_id", "gene_name", "transcript_id", "product")
+
+    def _matches(region):
+        if region["label"] in id_set:
+            return True
+        for key in _ID_KEYS:
+            if region["attrs"].get(key) in id_set:
+                return True
+        return False
+
+    return [r for r in regions if _matches(r)]
+
+
+# ---------------------------------------------------------------------------
+# Attribute expression filter
+# ---------------------------------------------------------------------------
+
+_EXPR_RE = re.compile(r'^([^><=!~\s]+)\s*(>=|<=|!=|>|<|=|~)?\s*(.*)$')
+
+
+def _parse_expr(expr):
+    """Parse a filter expression string into (key, operator, value).
+
+    Returns ``(key, None, None)`` for a bare key (existence check).
+    Raises ``ValueError`` for unparseable expressions.
+    """
+    m = _EXPR_RE.match(expr.strip())
+    if not m:
+        raise ValueError(f"Cannot parse filter expression: {expr!r}")
+    key, op, val = m.group(1), m.group(2) or None, m.group(3)
+    return key, op, val if op else None
+
+
+def _apply_expr(attrs, key, op, val):
+    """Return True if *attrs* satisfies the expression (key, op, val)."""
+    if key not in attrs:
+        return False
+    if op is None:
+        return True  # bare key — existence check
+
+    attr_val = attrs[key]
+
+    if op == "=":
+        return attr_val == val
+    if op == "!=":
+        return attr_val != val
+    if op == "~":
+        return val.lower() in attr_val.lower()
+
+    # Numerical comparisons — try float first, fall back to lexicographic
+    try:
+        a, b = float(attr_val), float(val)
+    except (ValueError, TypeError):
+        a, b = attr_val, val
+
+    if op == ">":  return a > b
+    if op == "<":  return a < b
+    if op == ">=": return a >= b
+    if op == "<=": return a <= b
+    return False
+
+
+def filter_by_attr(regions, expressions):
+    """Keep features that satisfy **all** of the given attribute expressions.
+
+    Parameters
+    ----------
+    regions : list of dict
+        Region list as returned by :func:`parse_gtf`.
+    expressions : str or list of str
+        One or more filter expression strings.  All must be satisfied
+        (AND logic).  See module docstring for expression syntax.
+
+    Returns
+    -------
+    list of dict
+    """
+    if isinstance(expressions, str):
+        expressions = [expressions]
+
+    parsed = [_parse_expr(e) for e in expressions]
+
+    return [
+        r for r in regions
+        if all(_apply_expr(r["attrs"], key, op, val) for key, op, val in parsed)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# External annotation table filter
+# ---------------------------------------------------------------------------
+
+def filter_by_table(regions, table_path, id_col, annotation_filter=None, sep="\t"):
+    """Keep features whose ID appears in an external annotation table.
+
+    Optionally, a column in the table can be filtered using the same
+    expression syntax as :func:`filter_by_attr`.
+
+    Parameters
+    ----------
+    regions : list of dict
+        Region list as returned by :func:`parse_gtf`.
+    table_path : str
+        Path to a delimited annotation file (TSV by default).  The first
+        row must be a header.
+    id_col : str
+        Name of the column in the table that contains feature identifiers
+        matching the ``label`` or attribute IDs of the GFF features.
+    annotation_filter : str or None
+        An optional filter expression applied to columns of the annotation
+        table (not the GFF attributes).  Uses the same syntax as
+        :func:`filter_by_attr`, e.g. ``"cazy_id=GH13"`` or
+        ``"identity>=90"``.
+    sep : str
+        Column delimiter.  Default ``"\\t"`` (TSV).  Use ``","`` for CSV.
+
+    Returns
+    -------
+    list of dict
+    """
+    # Load the table and build a set of qualifying IDs
+    qualifying_ids = set()
+    parsed_filter = _parse_expr(annotation_filter) if annotation_filter else None
+
+    with open(table_path, newline="") as fh:
+        reader = csv.DictReader(fh, delimiter=sep)
+        if id_col not in (reader.fieldnames or []):
+            available = ", ".join(reader.fieldnames or [])
+            raise ValueError(
+                f"Column {id_col!r} not found in {table_path!r}. "
+                f"Available columns: {available}"
+            )
+        for row in reader:
+            feature_id = row.get(id_col, "").strip()
+            if not feature_id:
+                continue
+            if parsed_filter is not None:
+                key, op, val = parsed_filter
+                if not _apply_expr(row, key, op, val):
+                    continue
+            qualifying_ids.add(feature_id)
+
+    # Reuse filter_by_ids logic to match qualifying IDs against regions
+    return filter_by_ids(regions, qualifying_ids)

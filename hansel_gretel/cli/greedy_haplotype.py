@@ -23,7 +23,7 @@ import pysam
 
 from hansel_gretel import (
     load_from_bam, load_from_crumbs, generate_path, reweight_hansel_from_path,
-    parse_gtf, score_haplotype,
+    parse_gtf, filter_by_ids, filter_by_attr, filter_by_table, score_haplotype,
 )
 
 
@@ -297,6 +297,62 @@ def _build_parser():
              "of the total variant sites in the region (0–1, default: no filter). "
              "Recovery for that region stops when this threshold is not met.",
     )
+
+    # --- Feature filtering (requires --gtf) ---
+    fg = p.add_argument_group(
+        "feature filtering",
+        "Restrict which GFF features are processed. Requires --gtf. "
+        "All supplied filters are applied in order (AND logic).",
+    )
+    fg.add_argument(
+        "--id-list",
+        default=None,
+        metavar="FILE",
+        help="Path to a plain-text file of feature identifiers (one per line). "
+             "Only features whose label, ID, Name, gene, or product attribute "
+             "matches an entry in the file are processed.",
+    )
+    fg.add_argument(
+        "--attr-filter",
+        action="append",
+        default=None,
+        metavar="EXPR",
+        help="Filter features by a GFF attribute expression. "
+             "May be supplied multiple times (all must match). "
+             "Syntax: key  |  key=value  |  key!=value  |  key~substring  |  "
+             "key>N  |  key<N  |  key>=N  |  key<=N. "
+             "Example: --attr-filter 'COG_category=C' --attr-filter 'evalue<1e-5'",
+    )
+    fg.add_argument(
+        "--annotation-table",
+        default=None,
+        metavar="FILE",
+        help="Path to a TSV/CSV annotation table (e.g. from DRAM or eggNOG-mapper). "
+             "Only features whose identifier appears in the table are processed. "
+             "Requires --annotation-id-col.",
+    )
+    fg.add_argument(
+        "--annotation-id-col",
+        default=None,
+        metavar="COL",
+        help="Column name in the annotation table that contains feature identifiers "
+             "(must match the GFF label, ID, Name, gene, or product attribute).",
+    )
+    fg.add_argument(
+        "--annotation-filter",
+        default=None,
+        metavar="EXPR",
+        help="Filter expression applied to columns of the annotation table "
+             "(not the GFF attributes). Same syntax as --attr-filter. "
+             "Example: --annotation-filter 'cazy_id=GH13'",
+    )
+    fg.add_argument(
+        "--annotation-sep",
+        default="\t",
+        metavar="CHAR",
+        help="Column delimiter for the annotation table (default: tab). "
+             "Use ',' for CSV.",
+    )
     return p
 
 
@@ -314,6 +370,51 @@ def _print_summary(summaries):
             f"[summary] {s['label']:<25}  {s['region_str']:<30}  "
             f"{s['n_sites']:>5}  {hap_str}  {log10p_str}\n"
         )
+
+
+def _apply_feature_filters(regions, args):
+    """Apply any requested feature filters to *regions* and return the subset."""
+    if args.id_list:
+        before = len(regions)
+        regions = filter_by_ids(regions, args.id_list)
+        sys.stderr.write(
+            f"[hansel-haplotype] --id-list: {len(regions)}/{before} features kept\n"
+        )
+
+    if args.attr_filter:
+        before = len(regions)
+        try:
+            regions = filter_by_attr(regions, args.attr_filter)
+        except ValueError as exc:
+            sys.stderr.write(f"[hansel-haplotype] ERROR in --attr-filter: {exc}\n")
+            sys.exit(1)
+        sys.stderr.write(
+            f"[hansel-haplotype] --attr-filter: {len(regions)}/{before} features kept\n"
+        )
+
+    if args.annotation_table:
+        if not args.annotation_id_col:
+            sys.stderr.write(
+                "[hansel-haplotype] ERROR: --annotation-table requires --annotation-id-col.\n"
+            )
+            sys.exit(1)
+        before = len(regions)
+        try:
+            regions = filter_by_table(
+                regions,
+                args.annotation_table,
+                args.annotation_id_col,
+                annotation_filter=args.annotation_filter,
+                sep=args.annotation_sep,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"[hansel-haplotype] ERROR in --annotation-table: {exc}\n")
+            sys.exit(1)
+        sys.stderr.write(
+            f"[hansel-haplotype] --annotation-table: {len(regions)}/{before} features kept\n"
+        )
+
+    return regions
 
 
 def main(argv=None):
@@ -347,6 +448,12 @@ def main(argv=None):
         except ValueError as exc:
             sys.stderr.write(f"[hansel-haplotype] ERROR: {exc}\n")
             sys.exit(1)
+
+        regions = _apply_feature_filters(regions, args)
+
+        if not regions:
+            sys.stderr.write("[hansel-haplotype] No features remain after filtering.\n")
+            sys.exit(0)
 
         sys.stderr.write(
             f"[hansel-haplotype] {len(regions)} {args.feature} feature(s) to process\n"

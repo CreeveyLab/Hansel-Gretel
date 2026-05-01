@@ -19,7 +19,7 @@ import sys
 
 import pysam
 
-from hansel_gretel import load_from_bam, parse_gtf
+from hansel_gretel import load_from_bam, parse_gtf, filter_by_ids, filter_by_attr, filter_by_table
 
 
 def _build_parser():
@@ -100,6 +100,59 @@ def _build_parser():
         help="Save the Hansel matrix to disk using this filename prefix. "
              "Ignored when --gtf is used.",
     )
+
+    # --- Feature filtering (requires --gtf) ---
+    fg = p.add_argument_group(
+        "feature filtering",
+        "Restrict which GFF features are summarised. Requires --gtf. "
+        "All supplied filters are applied in order (AND logic).",
+    )
+    fg.add_argument(
+        "--id-list",
+        default=None,
+        metavar="FILE",
+        help="Path to a plain-text file of feature identifiers (one per line). "
+             "Only features whose label, ID, Name, gene, or product attribute "
+             "matches an entry in the file are processed.",
+    )
+    fg.add_argument(
+        "--attr-filter",
+        action="append",
+        default=None,
+        metavar="EXPR",
+        help="Filter features by a GFF attribute expression. "
+             "May be supplied multiple times (all must match). "
+             "Syntax: key  |  key=value  |  key!=value  |  key~substring  |  "
+             "key>N  |  key<N  |  key>=N  |  key<=N.",
+    )
+    fg.add_argument(
+        "--annotation-table",
+        default=None,
+        metavar="FILE",
+        help="Path to a TSV/CSV annotation table. "
+             "Only features whose identifier appears in the table are processed. "
+             "Requires --annotation-id-col.",
+    )
+    fg.add_argument(
+        "--annotation-id-col",
+        default=None,
+        metavar="COL",
+        help="Column name in the annotation table that contains feature identifiers.",
+    )
+    fg.add_argument(
+        "--annotation-filter",
+        default=None,
+        metavar="EXPR",
+        help="Filter expression applied to columns of the annotation table. "
+             "Same syntax as --attr-filter.",
+    )
+    fg.add_argument(
+        "--annotation-sep",
+        default="\t",
+        metavar="CHAR",
+        help="Column delimiter for the annotation table (default: tab). "
+             "Use ',' for CSV.",
+    )
     return p
 
 
@@ -133,6 +186,44 @@ def _summarise_single(bam_path, region, args):
     return hansel_obj, sites
 
 
+def _apply_feature_filters(regions, args):
+    """Apply any requested feature filters to *regions* and return the subset."""
+    if args.id_list:
+        before = len(regions)
+        regions = filter_by_ids(regions, args.id_list)
+        print(f"[hansel-build] --id-list: {len(regions)}/{before} features kept")
+
+    if args.attr_filter:
+        before = len(regions)
+        try:
+            regions = filter_by_attr(regions, args.attr_filter)
+        except ValueError as exc:
+            print(f"[hansel-build] ERROR in --attr-filter: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(f"[hansel-build] --attr-filter: {len(regions)}/{before} features kept")
+
+    if args.annotation_table:
+        if not args.annotation_id_col:
+            print("[hansel-build] ERROR: --annotation-table requires --annotation-id-col.",
+                  file=sys.stderr)
+            sys.exit(1)
+        before = len(regions)
+        try:
+            regions = filter_by_table(
+                regions,
+                args.annotation_table,
+                args.annotation_id_col,
+                annotation_filter=args.annotation_filter,
+                sep=args.annotation_sep,
+            )
+        except ValueError as exc:
+            print(f"[hansel-build] ERROR in --annotation-table: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(f"[hansel-build] --annotation-table: {len(regions)}/{before} features kept")
+
+    return regions
+
+
 def main(argv=None):
     args = _build_parser().parse_args(argv)
 
@@ -149,6 +240,11 @@ def main(argv=None):
         except ValueError as exc:
             print(f"[hansel-build] ERROR: {exc}", file=sys.stderr)
             sys.exit(1)
+
+        regions = _apply_feature_filters(regions, args)
+        if not regions:
+            print("[hansel-build] No features remain after filtering.", file=sys.stderr)
+            sys.exit(0)
 
         print(f"[hansel-build] {len(regions)} {args.feature} feature(s) found\n")
 

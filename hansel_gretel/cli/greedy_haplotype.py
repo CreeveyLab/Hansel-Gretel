@@ -231,9 +231,12 @@ def _build_parser():
     p.add_argument(
         "--n-haplotypes",
         type=int,
-        default=2,
+        default=10,
         metavar="INT",
-        help="Number of haplotypes to recover per region (default: 2).",
+        help="Maximum number of haplotypes to recover per region (default: 10). "
+             "This is an upper bound — the algorithm stops earlier when the graph "
+             "is exhausted or when --max-p filtering rejects a path. "
+             "Raise for hyper-diverse communities; lower to limit output.",
     )
     p.add_argument(
         "--min-sites",

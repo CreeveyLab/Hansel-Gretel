@@ -215,7 +215,9 @@ Variant filtering:
   --window INT      Maximum site-index gap between paired sites (default: unlimited)
 
 Reconstruction:
-  --n-haplotypes INT        Number of haplotypes to recover per region (default: 2)
+  --n-haplotypes INT        Maximum haplotypes to recover per region (default: 10).
+                            Upper bound only — the algorithm stops earlier when the
+                            graph is exhausted or --max-p rejects a path.
 
 Support scoring and filtering:
   --permutations INT        Permutations for p-value estimation (default: 0 = analytical only)
@@ -319,7 +321,7 @@ hansel-haplotype sample.bam --gtf prokka/sample.gff
 
 # Require more coverage and request 4 haplotypes per gene
 hansel-haplotype sample.bam --gtf prokka/sample.gff \
-    --min-depth 10 --min-sites 5 --n-haplotypes 4
+    --min-depth 10 --min-sites 5 --n-haplotypes 20
 
 # Filter low-support haplotypes with permutation testing
 hansel-haplotype sample.bam --gtf prokka/sample.gff \
@@ -411,7 +413,7 @@ hansel-haplotype sample.bam --gtf annotation.gff --min-completeness 0.9
 | `--min-baseq` | Lower to 0 if base quality scores are not calibrated |
 | `--window` | Set to ~50 for short-read (Illumina) data; leave unlimited for long reads (PacBio/Nanopore) |
 | `--min-sites` | Raise (e.g. 5) to skip very short or poorly-covered genes in GTF mode |
-| `--n-haplotypes` | Set to the expected number of strains; start at 2 and increase if the graph is not exhausted |
+| `--n-haplotypes` | Upper bound on recoverable haplotypes (default 10). The algorithm stops naturally when evidence is exhausted; use `--max-p` for principled statistical stopping rather than relying on this ceiling. |
 | `--permutations` | 0 for fast analytical p-values; 1000+ for more reliable estimates on small regions |
 | `--max-p` | 0.05 is a reasonable starting point; raise if too many haplotypes are filtered |
 | `--min-completeness` | 0.8–0.9 to retain only near-complete reconstructions |
@@ -438,7 +440,7 @@ print(f"{len(sites)} variant sites, {hansel_obj.n_slices} reads")
 original = hansel_obj.copy()
 n_sites = len(sites)
 
-for i in range(3):
+for i in range(10):  # ceiling; algorithm stops earlier when graph is exhausted
     path, probs, min_marginal = generate_path(n_sites, hansel_obj, original)
     if path is None:
         break

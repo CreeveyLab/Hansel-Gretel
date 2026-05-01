@@ -7,6 +7,6 @@ mock_contig	example	CDS	1201	1450	.	+	0	ID=cds_dsrA;Name=dsrA;product=dissimilat
 mock_contig	example	CDS	1551	1800	.	+	0	ID=cds_amoA;Name=amoA;product=ammonia monooxygenase subunit A
 mock_contig	example	CDS	1901	2150	.	+	0	ID=cds_pmoA;Name=pmoA;product=particulate methane monooxygenase subunit A
 mock_contig	example	CDS	2251	2500	.	+	0	ID=cds_mmoX;Name=mmoX;product=soluble methane monooxygenase hydroxylase subunit
-mock_contig	example	CDS	2601	2850	.	+	0	ID=cds_nifH;Name=nifH;product=nitrogenase iron protein
-mock_contig	example	CDS	2951	3200	.	+	0	ID=cds_nirK;Name=nirK;product=copper-containing nitrite reductase
+mock_contig	example	CDS	2601	2850	.	-	0	ID=cds_nifH;Name=nifH;product=nitrogenase iron protein
+mock_contig	example	CDS	2951	3200	.	-	0	ID=cds_nirK;Name=nirK;product=copper-containing nitrite reductase
 mock_contig	example	CDS	3301	3550	.	+	0	ID=cds_norB;Name=norB;product=nitric-oxide reductase subunit B

@@ -5,6 +5,8 @@ This script creates a self-contained worked example:
 
   genome.fasta     – 4000 bp synthetic reference with 10 annotated genes
   annotation.gff   – GFF3 annotation (CDS features, Prokka-style)
+                     Eight genes on the + strand, two (nifH, nirK) on the
+                     - strand to demonstrate strand-aware haplotype output.
   reads.bam        – sorted, indexed BAM (~30x coverage, 2 co-existing
                      haplotypes in 6 of the 10 genes)
 
@@ -36,20 +38,20 @@ BASES = "ACGT"
 genome = list("".join(random.choices(BASES, k=GENOME_LEN)))
 
 # ── 2. Gene catalogue ────────────────────────────────────────────────────────
-# (gene_name, start_0based, end_exclusive, product_description)
-# All on the + strand; gene lengths chosen so reads of READ_LEN bp
-# can comfortably span multiple SNPs within a single gene.
+# (gene_name, start_0based, end_exclusive, product_description, strand)
+# nifH and nirK are annotated on the - strand to demonstrate that
+# hansel-haplotype reverse-complements their output sequences automatically.
 GENES = [
-    ("narG",  100,  400, "nitrate reductase alpha subunit"),
-    ("fdhA",  500,  750, "formate dehydrogenase subunit alpha"),
-    ("mcrA",  850, 1100, "methyl-coenzyme M reductase subunit alpha"),
-    ("dsrA", 1200, 1450, "dissimilatory sulfite reductase subunit alpha"),
-    ("amoA", 1550, 1800, "ammonia monooxygenase subunit A"),
-    ("pmoA", 1900, 2150, "particulate methane monooxygenase subunit A"),
-    ("mmoX", 2250, 2500, "soluble methane monooxygenase hydroxylase subunit"),
-    ("nifH", 2600, 2850, "nitrogenase iron protein"),
-    ("nirK", 2950, 3200, "copper-containing nitrite reductase"),
-    ("norB", 3300, 3550, "nitric-oxide reductase subunit B"),
+    ("narG",  100,  400, "nitrate reductase alpha subunit",                "+"),
+    ("fdhA",  500,  750, "formate dehydrogenase subunit alpha",             "+"),
+    ("mcrA",  850, 1100, "methyl-coenzyme M reductase subunit alpha",       "+"),
+    ("dsrA", 1200, 1450, "dissimilatory sulfite reductase subunit alpha",   "+"),
+    ("amoA", 1550, 1800, "ammonia monooxygenase subunit A",                 "+"),
+    ("pmoA", 1900, 2150, "particulate methane monooxygenase subunit A",     "+"),
+    ("mmoX", 2250, 2500, "soluble methane monooxygenase hydroxylase subunit", "+"),
+    ("nifH", 2600, 2850, "nitrogenase iron protein",                        "-"),
+    ("nirK", 2950, 3200, "copper-containing nitrite reductase",              "-"),
+    ("norB", 3300, 3550, "nitric-oxide reductase subunit B",                "+"),
 ]
 
 # ── 3. Haplotype SNPs ────────────────────────────────────────────────────────
@@ -72,7 +74,7 @@ SNPS = {
 
 # Bake haplotype-A alleles into the reference sequence.
 # HapA is the "dominant" / reference-like strain.
-for name, start, _, _ in GENES:
+for name, start, _, _, _ in GENES:
     for rel, a_allele, _ in SNPS[name]:
         genome[start + rel] = a_allele
 
@@ -91,10 +93,10 @@ gff_path = os.path.join(OUT_DIR, "annotation.gff")
 with open(gff_path, "w") as fh:
     fh.write("##gff-version 3\n")
     fh.write(f"##sequence-region {CONTIG} 1 {GENOME_LEN}\n")
-    for name, start, end, product in GENES:
+    for name, start, end, product, strand in GENES:
         # GFF3 coordinates are 1-based, inclusive
         fh.write(
-            f"{CONTIG}\texample\tCDS\t{start + 1}\t{end}\t.\t+\t0\t"
+            f"{CONTIG}\texample\tCDS\t{start + 1}\t{end}\t.\t{strand}\t0\t"
             f"ID=cds_{name};Name={name};product={product}\n"
         )
 print(f"[generate] Wrote {gff_path}")
@@ -119,7 +121,7 @@ bam_header = pysam.AlignmentHeader.from_dict({
 all_reads = []
 read_idx  = 0
 
-for gene_name, gene_start, gene_end, _ in GENES:
+for gene_name, gene_start, gene_end, _, _strand in GENES:
     gene_len      = gene_end - gene_start
     has_haplotypes = len(SNPS[gene_name]) >= 2
 

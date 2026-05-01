@@ -29,6 +29,7 @@ The package combines two previously separate tools:
   - [hansel-crumbs](#hansel-crumbs)
 - [GTF / GFF3 annotation-driven analysis](#gtf--gff3-annotation-driven-analysis)
   - [Feature filtering](#feature-filtering)
+- [Strand-aware output](#strand-aware-output)
 - [Haplotype support scores and filtering](#haplotype-support-scores-and-filtering)
 - [Partial haplotypes and truncation](#partial-haplotypes-and-truncation)
 - [Controlling sensitivity](#controlling-sensitivity)
@@ -306,9 +307,9 @@ Feature filtering (requires --gtf; all filters are AND-ed):
 **Single-region output (stdout):**
 
 ```
->haplotype_1  sites=42/42  log10p=-18.432  log10p_original=-18.432  z=3.21  p_analytical=0.0007
+>haplotype_1  region=contig_1:1000-5000  strand=+  sites=42/42  log10p=-18.432  log10p_original=-18.432  z=3.21  p_analytical=0.0007
 ACGTACGT...
->haplotype_2  sites=42/42  log10p=-21.107  log10p_original=-19.884  z=1.84  p_analytical=0.0329
+>haplotype_2  region=contig_1:1000-5000  strand=+  sites=42/42  log10p=-21.107  log10p_original=-19.884  z=1.84  p_analytical=0.0329
 CGTAGCTA...
 ```
 
@@ -317,27 +318,27 @@ CGTAGCTA...
 ```
 # region=contig_1:100-900 label=narG sites=18
 
->narG|haplotype_1  region=contig_1:100-900  sites=18/18  log10p=-9.421  log10p_original=-9.421  z=2.95  p_analytical=0.0016
+>narG|haplotype_1  region=contig_1:100-900  strand=+  sites=18/18  log10p=-9.421  log10p_original=-9.421  z=2.95  p_analytical=0.0016
 ACGTACGT...
->narG|haplotype_2  region=contig_1:100-900  sites=18/18  log10p=-11.304  log10p_original=-10.177  z=1.52  p_analytical=0.0643
+>narG|haplotype_2  region=contig_1:100-900  strand=+  sites=18/18  log10p=-11.304  log10p_original=-10.177  z=1.52  p_analytical=0.0643
 CGTAGCTA...
 
 # region=contig_2:50-500 label=mcrA sites=31
 
->mcrA|haplotype_1  region=contig_2:50-500  sites=31/31  log10p=-15.002  log10p_original=-15.002  z=3.10  p_analytical=0.0010
+>mcrA|haplotype_1  region=contig_2:50-500  strand=+  sites=31/31  log10p=-15.002  log10p_original=-15.002  z=3.10  p_analytical=0.0010
 TGCATGCA...
 ```
 
 When using `--permutations`:
 
 ```
->narG|haplotype_1  region=contig_1:100-900  sites=18/18  log10p=-9.421  log10p_original=-9.421  z=2.95  p_analytical=0.0016  p_permutation=0.0020
+>narG|haplotype_1  region=contig_1:100-900  strand=+  sites=18/18  log10p=-9.421  log10p_original=-9.421  z=2.95  p_analytical=0.0016  p_permutation=0.0020
 ```
 
 Truncated paths are marked with `TRUNCATED` and `sites=M/N` where M < N:
 
 ```
->narG|haplotype_2  region=contig_1:100-900  sites=12/18  log10p=-6.832  log10p_original=-7.104  z=1.12  p_analytical=0.1314  TRUNCATED
+>narG|haplotype_2  region=contig_1:100-900  strand=+  sites=12/18  log10p=-6.832  log10p_original=-7.104  z=1.12  p_analytical=0.1314  TRUNCATED
 ```
 
 A per-region summary table is written to **stderr** at the end of a GTF run:
@@ -354,6 +355,7 @@ A per-region summary table is written to **stderr** at the end of a GTF run:
 
 | Field | Description |
 |---|---|
+| `strand` | `+` or `-` — the annotated strand of the feature (see [Strand-aware output](#strand-aware-output)) |
 | `sites=M/N` | M sites traversed out of N total variant sites in the region |
 | `log10p` | Joint log₁₀ probability under the current (reweighted) graph |
 | `log10p_original` | Joint log₁₀ probability under the original (unweighted) graph |
@@ -588,6 +590,65 @@ hansel-haplotype sample.bam --gtf prokka/sample.gff \
 
 The same filtering flags are available in `hansel-build --gtf` for previewing
 variant site counts before committing to haplotype reconstruction.
+
+---
+
+## Strand-aware output
+
+Haplotype sequences are always returned in the 5'→3' direction of the annotated
+feature, not necessarily the 5'→3' direction of the reference.
+
+### GTF / GFF3 mode
+
+When `--gtf` is used, the strand field of each feature is read directly from the
+GFF. Features annotated on the `-` strand have their recovered haplotype sequences
+automatically reverse-complemented before output. The `strand` field in the FASTA
+header records this explicitly.
+
+```
+# + strand gene — sequence as assembled from the reference
+>narG|haplotype_1  region=mock_contig:101-400  strand=+  sites=3/3  ...
+ACGTACGT...
+
+# - strand gene — sequence reverse-complemented to read 5'→3' on the coding strand
+>nirK|haplotype_1  region=mock_contig:2951-3200  strand=-  sites=2/2  ...
+TTACGGAT...
+```
+
+Using the example data:
+
+```bash
+cd example/
+hansel-haplotype reads.bam --gtf annotation.gff --outdir results/
+```
+
+`nifH` (invariant, `-` strand) and `nirK` (2 haplotypes, `-` strand) will produce
+sequences that are the reverse complement of the raw reference-orientation assembly.
+The eight `+`-strand genes are unaffected.
+
+### Single-region mode
+
+In single-region mode there is no GFF to consult for strand. Supplying coordinates
+in **reverse order** (start > end) signals that you want the minus-strand sequence:
+
+```bash
+# + strand: coordinates low → high, sequence in reference orientation
+hansel-haplotype reads.bam --region mock_contig:2951-3200
+
+# - strand: coordinates high → low, output is reverse-complemented
+hansel-haplotype reads.bam --region mock_contig:3200-2951
+```
+
+When reversed coordinates are detected, hansel-haplotype normalises them internally
+for the BAM query and logs a message to stderr:
+
+```
+[hansel-haplotype] Reversed coordinates detected: treating as minus strand,
+                   normalised region to mock_contig:2951-3200
+```
+
+The output FASTA will carry `strand=-` in the header regardless of how the
+region was specified.
 
 ---
 

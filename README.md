@@ -284,9 +284,13 @@ Support scoring and filtering:
 
 Output:
   --outdir DIR              Write FASTA files to this directory instead of stdout.
-                            GTF mode: one file per feature named
-                              {label}__{contig}_{start}-{end}.fasta
-                            plus a summary.tsv.
+                            GTF mode: one file per feature, named:
+                              {unique_id}__{contig}_{start}-{end}.fasta
+                            or if a gene name is also available:
+                              {unique_id}__{gene_name}__{contig}_{start}-{end}.fasta
+                            unique_id is taken from the GFF3 ID / GTF gene_id
+                            attribute; gene_name from Name/gene (GFF3) or
+                            gene_name (GTF).  A summary.tsv is also written.
                             Single-region mode: one {region}.fasta file.
                             Directory is created if it does not exist.
 
@@ -450,6 +454,25 @@ hansel-haplotype sample.bam --gtf prokka/sample.gff --outdir results/ 2> run.log
 
 # Use gene-level features instead of CDS
 hansel-haplotype sample.bam --gtf annotation.gtf --feature gene
+```
+
+Output files in `results/` are named by the feature's unique database ID with the
+gene name appended when present:
+
+```
+results/
+  PROKKA_00001__narG__contig_1_100-900.fasta   # ID + gene name
+  PROKKA_00042__contig_1_5200-6100.fasta       # ID only (no Name/gene attr)
+  summary.tsv
+```
+
+For GTF input (ENSEMBL/GENCODE) the `gene_id` is used as the unique ID and
+`gene_name` as the optional suffix:
+
+```
+results/
+  ENSG00000139618__BRCA2__chr13_32315086-32400266.fasta
+  summary.tsv
 ```
 
 ---

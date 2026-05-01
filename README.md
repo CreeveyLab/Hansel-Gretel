@@ -118,14 +118,14 @@ hansel-build sample.bam --gtf prokka/sample.gff
 ### 4. Recover haplotypes
 
 ```bash
-# Recover haplotypes for every CDS in the Prokka annotation
-hansel-haplotype sample.bam --gtf prokka/sample.gff > haplotypes.fasta 2> run.log
+# Recover haplotypes for every CDS — one FASTA file per gene in results/
+hansel-haplotype sample.bam --gtf prokka/sample.gff --outdir results/ 2> run.log
 
 # Filter low-confidence haplotypes using a p-value threshold
 hansel-haplotype sample.bam --gtf prokka/sample.gff \
-    --permutations 1000 --max-p 0.05 > haplotypes.fasta 2> run.log
+    --outdir results/ --permutations 1000 --max-p 0.05 2> run.log
 
-# Inspect the summary table in the log
+# Inspect the summary table (also written to results/summary.tsv)
 grep '\[summary\]' run.log
 ```
 
@@ -153,11 +153,11 @@ when you want to re-run haplotype recovery with different parameters (e.g. `--wi
 hansel-crumbs sample.bam sample.crumbs
 
 # Step 2 — reconstruct haplotypes from the crumbs file (BAM not needed)
-hansel-haplotype --crumbs sample.crumbs --gtf prokka/sample.gff > haplotypes.fasta
+hansel-haplotype --crumbs sample.crumbs --gtf prokka/sample.gff --outdir results/
 
 # Re-run with different parameters at no extra I/O cost
 hansel-haplotype --crumbs sample.crumbs --gtf prokka/sample.gff \
-    --window 50 --permutations 1000 --max-p 0.05 > haplotypes_filtered.fasta
+    --outdir results_filtered/ --window 50 --permutations 1000 --max-p 0.05
 
 # Query a single region interactively
 hansel-haplotype --crumbs sample.crumbs --region contig_1:1000-5000
@@ -281,6 +281,14 @@ Support scoring and filtering:
                             further haplotypes for that region (default: no filter)
   --min-completeness FLOAT  Discard truncated haplotypes below this fraction of total
                             variant sites (0–1, default: no filter)
+
+Output:
+  --outdir DIR              Write FASTA files to this directory instead of stdout.
+                            GTF mode: one file per feature named
+                              {label}__{contig}_{start}-{end}.fasta
+                            plus a summary.tsv.
+                            Single-region mode: one {region}.fasta file.
+                            Directory is created if it does not exist.
 
 Feature filtering (requires --gtf; all filters are AND-ed):
   --id-list FILE              Plain-text file of feature identifiers, one per line
@@ -434,9 +442,11 @@ hansel-haplotype sample.bam --gtf prokka/sample.gff \
 hansel-haplotype sample.bam --gtf prokka/sample.gff \
     --min-completeness 0.8
 
-# Save FASTA to file, log (including summary) to file
-hansel-haplotype sample.bam --gtf prokka/sample.gff \
-    > haplotypes.fasta 2> run.log
+# Write one FASTA per gene to a directory (recommended for GTF mode)
+hansel-haplotype sample.bam --gtf prokka/sample.gff --outdir results/
+
+# Capture the progress log separately
+hansel-haplotype sample.bam --gtf prokka/sample.gff --outdir results/ 2> run.log
 
 # Use gene-level features instead of CDS
 hansel-haplotype sample.bam --gtf annotation.gtf --feature gene

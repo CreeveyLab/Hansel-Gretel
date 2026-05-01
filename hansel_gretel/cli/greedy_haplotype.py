@@ -17,6 +17,8 @@ Usage::
 """
 
 import argparse
+import os
+import re
 import sys
 
 import pysam
@@ -50,7 +52,23 @@ def _load_region(args, region_str):
     )
 
 
-def _reconstruct_region(region_str, label, args):
+def _make_filename(label, region_str):
+    """Build a safe FASTA filename from a feature label and region string.
+
+    Format: ``{safe_label}__{contig}_{start}-{end}.fasta``
+
+    The label is sanitised by replacing any character that is not a word
+    character or hyphen with an underscore and collapsing runs of underscores.
+    The region colon separator is replaced with an underscore so the filename
+    is safe on all platforms.
+    """
+    safe_label = re.sub(r'[^\w\-]', '_', label)
+    safe_label = re.sub(r'_+', '_', safe_label).strip('_')
+    safe_region = region_str.replace(':', '_')
+    return f"{safe_label}__{safe_region}.fasta"
+
+
+def _reconstruct_region(region_str, label, args, output_fh=None):
     """Run the full Gretel pipeline for one region.
 
     Returns a summary dict:
@@ -82,8 +100,9 @@ def _reconstruct_region(region_str, label, args):
     original_h = h.copy()
     n_recovered = 0
     best_log10p = None
+    out = output_fh or sys.stdout
 
-    print(f"\n# region={region_str} label={label} sites={n_sites}")
+    print(f"\n# region={region_str} label={label} sites={n_sites}", file=out)
 
     for hap_n in range(1, args.n_haplotypes + 1):
         path, probs, min_marginal = generate_path(n_sites, h, original_h)
@@ -138,9 +157,10 @@ def _reconstruct_region(region_str, label, args):
             f"  sites={n_traversed}/{n_sites}"
             f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
             f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
-            f"{p_perm_str}{trunc_str}"
+            f"{p_perm_str}{trunc_str}",
+            file=out,
         )
-        print(seq)
+        print(seq, file=out)
         n_recovered += 1
 
         if truncated:
@@ -298,6 +318,17 @@ def _build_parser():
              "Recovery for that region stops when this threshold is not met.",
     )
 
+    p.add_argument(
+        "--outdir",
+        default=None,
+        metavar="DIR",
+        help="Write FASTA output to files in this directory instead of stdout. "
+             "In GTF mode each feature is written to its own file named "
+             "{label}__{contig}_{start}-{end}.fasta; a summary.tsv is also written. "
+             "In single-region mode a single {region}.fasta is written. "
+             "The directory is created if it does not exist.",
+    )
+
     # --- Feature filtering (requires --gtf) ---
     fg = p.add_argument_group(
         "feature filtering",
@@ -354,6 +385,16 @@ def _build_parser():
              "Use ',' for CSV.",
     )
     return p
+
+
+def _write_summary_tsv(summaries, path):
+    """Write the per-region summary as a TSV file."""
+    with open(path, "w") as fh:
+        fh.write("label\tregion\tn_sites\tn_haplotypes\tbest_log10p\n")
+        for s in summaries:
+            log10p = f"{s['best_log10p']:.3f}" if s["best_log10p"] is not None else ""
+            fh.write(f"{s['label']}\t{s['region_str']}\t{s['n_sites']}\t"
+                     f"{s['n_haplotypes']}\t{log10p}\n")
 
 
 def _print_summary(summaries):
@@ -459,14 +500,33 @@ def main(argv=None):
             f"[hansel-haplotype] {len(regions)} {args.feature} feature(s) to process\n"
         )
 
+        if args.outdir:
+            os.makedirs(args.outdir, exist_ok=True)
+
         summaries = []
         for region in regions:
-            summary = _reconstruct_region(
-                region["region_str"], region["label"], args
-            )
+            if args.outdir:
+                fname = _make_filename(region["label"], region["region_str"])
+                fpath = os.path.join(args.outdir, fname)
+                with open(fpath, "w") as fh:
+                    summary = _reconstruct_region(
+                        region["region_str"], region["label"], args, output_fh=fh
+                    )
+                if summary["n_haplotypes"] > 0:
+                    sys.stderr.write(f"[hansel-haplotype] Written: {fpath}\n")
+            else:
+                summary = _reconstruct_region(
+                    region["region_str"], region["label"], args
+                )
             summaries.append(summary)
 
         _print_summary(summaries)
+
+        if args.outdir:
+            _write_summary_tsv(summaries, os.path.join(args.outdir, "summary.tsv"))
+            sys.stderr.write(
+                f"[hansel-haplotype] Summary table: {os.path.join(args.outdir, 'summary.tsv')}\n"
+            )
 
     else:
         # --- Single-region mode ---
@@ -479,77 +539,16 @@ def main(argv=None):
             sys.exit(1)
 
         sys.stderr.write(f"[hansel-haplotype] Loading {source} ...\n")
-        try:
-            h, sites = _load_region(args, region_str)
-        except ValueError as exc:
-            sys.stderr.write(f"[hansel-haplotype] ERROR: {exc}\n")
-            sys.exit(1)
 
-        n_sites = len(sites)
-        sys.stderr.write(
-            f"[hansel-haplotype] {n_sites} variant sites, {h.n_slices} reads\n\n"
-        )
-
-        original_h = h.copy()
-
-        for hap_n in range(1, args.n_haplotypes + 1):
-            path, probs, min_marginal = generate_path(n_sites, h, original_h)
-
-            if path is None:
-                sys.stderr.write(
-                    f"[hansel-haplotype] No further haplotypes recoverable after {hap_n - 1}.\n"
-                )
-                break
-
-            n_traversed = probs["n_traversed"]
-            truncated = probs["truncated"]
-            completeness = n_traversed / n_sites
-
-            if args.min_completeness is not None and completeness < args.min_completeness:
-                sys.stderr.write(
-                    f"[hansel-haplotype] hap {hap_n}: "
-                    f"completeness={completeness:.2f} < --min-completeness={args.min_completeness}; stopping\n"
-                )
-                break
-
-            scores = score_haplotype(path, original_h, n_permutations=args.permutations)
-
-            hp    = probs["hp_current"]
-            hp_uw = scores["hp_original"]
-
-            p_filter = scores["p_permutation"] if scores["p_permutation"] is not None else scores["p_analytical"]
-
-            if args.max_p is not None and p_filter > args.max_p:
-                sys.stderr.write(
-                    f"[hansel-haplotype] hap {hap_n}: p={p_filter:.4f} > --max-p={args.max_p}; stopping\n"
-                )
-                break
-
-            seq = "".join(str(s) for s in path[1:])
-
-            p_perm_str = (
-                f"  p_permutation={scores['p_permutation']:.4f}"
-                if scores["p_permutation"] is not None else ""
-            )
-            trunc_str = "  TRUNCATED" if truncated else ""
-
-            print(
-                f">haplotype_{hap_n}  sites={n_traversed}/{n_sites}"
-                f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
-                f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
-                f"{p_perm_str}{trunc_str}"
-            )
-            print(seq)
-
-            if truncated:
-                sys.stderr.write(
-                    f"[hansel-haplotype] haplotype {hap_n} truncated at "
-                    f"site {n_traversed}/{n_sites}; stopping\n"
-                )
-                break
-
-            if hap_n < args.n_haplotypes:
-                reweight_hansel_from_path(h, path, min_marginal)
+        if args.outdir:
+            os.makedirs(args.outdir, exist_ok=True)
+            fname = _make_filename(label, region_str) if region_str else "haplotypes.fasta"
+            fpath = os.path.join(args.outdir, fname)
+            with open(fpath, "w") as fh:
+                _reconstruct_region(region_str, label, args, output_fh=fh)
+            sys.stderr.write(f"[hansel-haplotype] Written: {fpath}\n")
+        else:
+            _reconstruct_region(region_str, label, args)
 
 
 if __name__ == "__main__":

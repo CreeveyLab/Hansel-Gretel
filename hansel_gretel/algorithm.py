@@ -144,6 +144,45 @@ def generate_path(n_snps, hansel, original_hansel, debug_hpos=None):
     return current_path, probs, min(marginals)
 
 
+def count_decisive_reads(path, original_hansel):
+    """Count a lower bound on reads that directly support a haplotype path.
+
+    For each consecutive pair of variant sites (i, i+1) in the path, reads
+    the raw co-occurrence count from the *original* (unweighted) Hansel matrix.
+    Returns the minimum across all such pairs.
+
+    This minimum is a conservative lower bound on the number of reads that
+    spanned every consecutive step of this haplotype carrying the correct allele
+    at both sites.  It is reported in the FASTA header as ``decisive_reads`` to
+    give a rough indication of per-haplotype abundance.
+
+    Parameters
+    ----------
+    path : list
+        Path as returned by ``generate_path``; sentinel at index 0, alleles
+        at indices 1..n_traversed.
+    original_hansel : hansel_gretel.Hansel
+        Unmodified copy of the Hansel graph (before any reweighting).
+
+    Returns
+    -------
+    int
+        Minimum pairwise read count across consecutive site pairs, or 0 when
+        the path covers fewer than 2 variant sites.
+    """
+    n_traversed = len(path) - 1  # exclude sentinel
+    if n_traversed < 2:
+        return 0
+
+    min_count = None
+    for i in range(1, n_traversed):
+        count = int(original_hansel[path[i], path[i + 1], i, i + 1])
+        if min_count is None or count < min_count:
+            min_count = count
+
+    return min_count if min_count is not None else 0
+
+
 def score_haplotype(path, original_hansel, n_permutations=0):
     """Compute a statistical support score for a recovered haplotype path.
 

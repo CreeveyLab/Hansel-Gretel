@@ -26,7 +26,7 @@ import pysam
 from hansel_gretel import (
     load_from_bam, load_from_crumbs, generate_path, reweight_hansel_from_path,
     parse_gtf, filter_by_ids, filter_by_attr, filter_by_table, score_haplotype,
-    NoVariantSites,
+    count_decisive_reads, NoVariantSites,
 )
 
 
@@ -349,6 +349,8 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
         if strand == "-":
             seq = _revcomp(seq)
 
+        decisive = count_decisive_reads(path, original_h)
+
         # Build FASTA header
         p_perm_str = (
             f"  p_permutation={scores['p_permutation']:.4f}"
@@ -360,6 +362,7 @@ def _reconstruct_region(region_str, label, args, output_fh=None, strand="+"):
         print(
             f">{label}|haplotype_{hap_n}  region={region_str}{strand_str}"
             f"  sites={n_traversed}/{n_sites}"
+            f"  decisive_reads={decisive}"
             f"  log10p={hp:.3f}  log10p_original={hp_uw:.3f}"
             f"  z={scores['z_score']:.2f}  p_analytical={scores['p_analytical']:.4f}"
             f"{p_perm_str}{trunc_str}",

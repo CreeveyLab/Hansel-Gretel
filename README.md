@@ -28,6 +28,7 @@ The package combines two previously separate tools:
   - [hansel-haplotype](#hansel-haplotype)
   - [hansel-crumbs](#hansel-crumbs)
 - [GTF / GFF3 annotation-driven analysis](#gtf--gff3-annotation-driven-analysis)
+  - [Feature filtering](#feature-filtering)
 - [Haplotype support scores and filtering](#haplotype-support-scores-and-filtering)
 - [Partial haplotypes and truncation](#partial-haplotypes-and-truncation)
 - [Controlling sensitivity](#controlling-sensitivity)
@@ -198,6 +199,14 @@ Variant filtering:
 
 Output:
   --save PREFIX     Save the Hansel matrix to disk with this filename prefix
+
+Feature filtering (requires --gtf; all filters are AND-ed):
+  --id-list FILE              Plain-text file of feature identifiers, one per line
+  --attr-filter EXPR          GFF attribute expression (repeatable); see below
+  --annotation-table FILE     External TSV/CSV annotation table
+  --annotation-id-col COL     Column in the table containing feature identifiers
+  --annotation-filter EXPR    Expression applied to annotation table columns
+  --annotation-sep CHAR       Table delimiter (default: tab)
 ```
 
 **Whole-file output:**
@@ -272,6 +281,14 @@ Support scoring and filtering:
                             further haplotypes for that region (default: no filter)
   --min-completeness FLOAT  Discard truncated haplotypes below this fraction of total
                             variant sites (0–1, default: no filter)
+
+Feature filtering (requires --gtf; all filters are AND-ed):
+  --id-list FILE              Plain-text file of feature identifiers, one per line
+  --attr-filter EXPR          GFF attribute expression (repeatable); see below
+  --annotation-table FILE     External TSV/CSV annotation table
+  --annotation-id-col COL     Column in the table containing feature identifiers
+  --annotation-filter EXPR    Expression applied to annotation table columns
+  --annotation-sep CHAR       Table delimiter (default: tab)
 ```
 
 **Single-region output (stdout):**
@@ -424,6 +441,120 @@ hansel-haplotype sample.bam --gtf prokka/sample.gff \
 # Use gene-level features instead of CDS
 hansel-haplotype sample.bam --gtf annotation.gtf --feature gene
 ```
+
+---
+
+## Feature filtering
+
+When using `--gtf`, all three filters below can be combined freely. They are applied
+in order (ID list → attribute expressions → annotation table) and AND-ed together.
+Each filter logs how many features were kept to stderr.
+
+### Filter by ID list
+
+Supply a plain-text file with one feature identifier per line. A feature is kept
+if its `label`, `ID`, `Name`, `gene`, `gene_id`, `gene_name`, or `product`
+attribute matches any entry in the file.
+
+```bash
+hansel-haplotype sample.bam --gtf prokka/sample.gff --id-list targets.txt
+```
+
+`targets.txt`:
+```
+narG
+mcrA
+fdhA
+```
+
+### Filter by GFF attribute expression
+
+Filter on any key-value pair in GFF column 9 using a concise expression syntax.
+`--attr-filter` may be supplied multiple times; all expressions must match (AND logic).
+
+**Expression syntax:**
+
+| Expression | Meaning |
+|---|---|
+| `key` | Attribute must exist (any value) |
+| `key=value` | Exact string match |
+| `key!=value` | String inequality |
+| `key~pattern` | Case-insensitive substring match |
+| `key>N` | Numerical greater-than |
+| `key<N` | Numerical less-than |
+| `key>=N` | Numerical greater-than-or-equal |
+| `key<=N` | Numerical less-than-or-equal |
+
+For numerical operators (`>`, `<`, `>=`, `<=`), both sides are cast to `float`.
+If either value is not numeric the comparison falls back to lexicographic ordering.
+
+```bash
+# Features assigned to COG functional category C (energy metabolism)
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --attr-filter "COG_category=C"
+
+# Strong e-value (stored as an attribute by some annotation tools)
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --attr-filter "evalue<1e-5"
+
+# Product name contains a substring (case-insensitive)
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --attr-filter "product~oxidoreductase"
+
+# Attribute must exist at all
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --attr-filter "KEGG_ko"
+
+# Multiple expressions — all must match
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --attr-filter "COG_category=C" \
+    --attr-filter "evalue<1e-5" \
+    --attr-filter "identity>=90"
+```
+
+### Filter by external annotation table
+
+Join features against a separate TSV or CSV annotation file (e.g. from DRAM,
+eggNOG-mapper, or an in-house pipeline). Only features whose identifier appears
+in the table are processed. An optional column filter using the same expression
+syntax as `--attr-filter` further restricts which table rows qualify.
+
+```bash
+# All features present in the DRAM annotations table
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --annotation-table dram/annotations.tsv \
+    --annotation-id-col "fasta"
+
+# Only features assigned to a specific CAZy family
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --annotation-table dram/annotations.tsv \
+    --annotation-id-col "fasta" \
+    --annotation-filter "cazy_id=GH13"
+
+# eggNOG-mapper output: only features with a KEGG ortholog assigned
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --annotation-table eggnog.annotations \
+    --annotation-id-col "#query" \
+    --annotation-filter "KEGG_ko"
+
+# CSV file, filter on percent identity
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --annotation-table hits.csv \
+    --annotation-id-col "query_id" \
+    --annotation-filter "pident>=90" \
+    --annotation-sep ","
+
+# Combine all three filter types
+hansel-haplotype sample.bam --gtf prokka/sample.gff \
+    --id-list priority_genes.txt \
+    --attr-filter "COG_category=C" \
+    --annotation-table dram/annotations.tsv \
+    --annotation-id-col "fasta" \
+    --annotation-filter "cazy_id~GH"
+```
+
+The same filtering flags are available in `hansel-build --gtf` for previewing
+variant site counts before committing to haplotype reconstruction.
 
 ---
 
@@ -742,6 +873,54 @@ Returns `(hansel_obj, sites)` — the same contract as `load_from_bam`. Raises `
 
 ---
 
+#### `filter_by_ids(regions, ids)`
+
+Keep only features whose identifier matches any entry in `ids`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `regions` | list of dict | Region list as returned by `parse_gtf` |
+| `ids` | str, list, or set | Path to a plain-text file (one ID per line), or a collection of strings |
+
+Matching is attempted against the feature `label` and the `ID`, `Name`, `gene`,
+`gene_id`, `gene_name`, `transcript_id`, and `product` attributes.
+
+---
+
+#### `filter_by_attr(regions, expressions)`
+
+Keep features that satisfy **all** of the given attribute expressions.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `regions` | list of dict | Region list as returned by `parse_gtf` |
+| `expressions` | str or list of str | One or more expression strings (AND logic) |
+
+**Expression syntax:** `key`, `key=value`, `key!=value`, `key~pattern`,
+`key>N`, `key<N`, `key>=N`, `key<=N`. Numerical operators try `float` conversion
+first and fall back to lexicographic comparison.
+
+Raises `ValueError` for unparseable expression strings.
+
+---
+
+#### `filter_by_table(regions, table_path, id_col, annotation_filter=None, sep="\t")`
+
+Keep features whose identifier appears in an external annotation table, with an
+optional column-level filter.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `regions` | list of dict | Region list as returned by `parse_gtf` |
+| `table_path` | str | Path to a delimited annotation file (TSV by default) |
+| `id_col` | str | Column name containing feature identifiers |
+| `annotation_filter` | str \| None | Optional expression applied to table columns (same syntax as `filter_by_attr`) |
+| `sep` | str | Column delimiter (default `"\t"`; use `","` for CSV) |
+
+Raises `ValueError` if `id_col` is not present in the table header.
+
+---
+
 #### `parse_gtf(gtf_path, feature_type="CDS", bam_contigs=None)`
 
 Parse a GTF or GFF3 annotation file. Format is detected automatically.
@@ -877,7 +1056,7 @@ hansel_gretel/
     hansel.py            Hansel data structure (numpy ndarray subclass)
     bam.py               BAM loading and variant-site discovery
     algorithm.py         Gretel path generation, reweighting, and scoring
-    gtf.py               GTF/GFF3 parser
+    gtf.py               GTF/GFF3 parser and feature filters (filter_by_ids, filter_by_attr, filter_by_table)
     crumbs.py            Pre-built observation store (build and query)
     cli/
         bam_to_hansel.py     hansel-build entry point

@@ -34,7 +34,17 @@ from hansel_gretel import (
 # ---------------------------------------------------------------------------
 
 def _load_region(args, region_str):
-    """Load a Hansel matrix for one region from BAM or crumbs file."""
+    """Load a Hansel matrix and consensus for one region from BAM or crumbs.
+
+    Returns
+    -------
+    hansel_obj : Hansel
+    sites : list of dict
+    consensus : dict
+        ``{contig: {ref_pos: base}}`` (BAM mode) or ``{ref_pos: base}``
+        (crumbs mode, already scoped to the queried region).
+        Empty dict if consensus is unavailable.
+    """
     if args.crumbs:
         return load_from_crumbs(
             args.crumbs,
@@ -111,6 +121,74 @@ def _make_filename_simple(label, region_str):
     return f"{safe_label}__{safe_region}.fasta"
 
 
+def _build_full_seq(path, sites, consensus, region_str):
+    """Reconstruct the full-length haplotype sequence for a region.
+
+    Fills a byte array with consensus bases for every position in the region,
+    then substitutes the path-chosen allele at each variant site.  Positions
+    with no read coverage are left as ``'N'``.
+
+    Parameters
+    ----------
+    path : list
+        Path as returned by ``generate_path``; sentinel at index 0, alleles
+        at indices 1..n_traversed.
+    sites : list of dict
+        Variant-site catalogue for the region (same order as path indices).
+    consensus : dict
+        Either ``{contig: {ref_pos: base}}`` (BAM mode) or
+        ``{ref_pos: base}`` (crumbs mode, already scoped to the region).
+    region_str : str or None
+        Samtools-style region string ``"contig:start-end"`` (1-based, inclusive).
+        When ``None`` or unparseable, falls back to variant-sites-only output.
+
+    Returns
+    -------
+    str
+        Full-length nucleotide sequence for the region.
+    """
+    # Fall back to variant-only if we can't determine the region span
+    if not consensus or not region_str or ":" not in region_str:
+        return "".join(str(s) for s in path[1:])
+    try:
+        contig, coords = region_str.split(":", 1)
+        start_str, end_str = coords.split("-", 1)
+        r_start = int(start_str) - 1   # 0-based, inclusive
+        r_end   = int(end_str)          # 0-based, exclusive
+    except (ValueError, AttributeError):
+        return "".join(str(s) for s in path[1:])
+
+    region_len = r_end - r_start
+    if region_len <= 0:
+        return "".join(str(s) for s in path[1:])
+
+    # Resolve the per-position lookup, handling both dict shapes
+    if contig in consensus and isinstance(consensus[contig], dict):
+        # BAM mode: {contig: {ref_pos: base}}
+        pos_to_base = consensus[contig]
+    else:
+        # Crumbs mode: {ref_pos: base} already scoped to this region
+        pos_to_base = consensus
+
+    # Build sequence: start with all-N, fill consensus, then overlay path alleles
+    seq = bytearray(b'N' * region_len)
+    for ref_pos, base in pos_to_base.items():
+        i = ref_pos - r_start
+        if 0 <= i < region_len:
+            seq[i] = ord(base)
+
+    for site_idx in range(len(path) - 1):   # path[0] is the sentinel
+        if site_idx >= len(sites):
+            break
+        ref_pos = sites[site_idx]["ref_pos"]
+        allele  = str(path[site_idx + 1])
+        i = ref_pos - r_start
+        if 0 <= i < region_len:
+            seq[i] = ord(allele)
+
+    return seq.decode("ascii")
+
+
 def _reconstruct_region(region_str, label, args, output_fh=None):
     """Run the full Gretel pipeline for one region.
 
@@ -120,7 +198,7 @@ def _reconstruct_region(region_str, label, args, output_fh=None):
     Writes progress to stderr.
     """
     try:
-        h, sites = _load_region(args, region_str)
+        h, sites, consensus = _load_region(args, region_str)
     except ValueError:
         sys.stderr.write(f"[hansel-haplotype] SKIP {label} ({region_str}): no variant sites\n")
         return {"label": label, "region_str": region_str,
@@ -186,7 +264,7 @@ def _reconstruct_region(region_str, label, args, output_fh=None):
         if best_log10p is None or hp_uw > best_log10p:
             best_log10p = hp_uw
 
-        seq = "".join(str(s) for s in path[1:])
+        seq = _build_full_seq(path, sites, consensus, region_str)
 
         # Build FASTA header
         p_perm_str = (

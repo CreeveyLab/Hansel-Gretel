@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS read_obs (
     obs_blob    BLOB    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_read_obs_range ON read_obs (min_site_id, max_site_id);
+CREATE TABLE IF NOT EXISTS consensus_seq (
+    contig TEXT PRIMARY KEY,
+    seq    BLOB NOT NULL
+);
 """
 
 _BATCH = 10_000
@@ -82,7 +86,7 @@ def build_crumbs(bam_path, crumbs_path, region=None,
     int
         Number of variant sites written.
     """
-    sites = _discover_variant_sites(
+    sites, consensus = _discover_variant_sites(
         bam_path, region, min_depth, min_allele_freq, min_mapq, min_baseq
     )
     if not sites:
@@ -94,6 +98,7 @@ def build_crumbs(bam_path, crumbs_path, region=None,
     try:
         con.executescript(_SCHEMA)
         _write_sites(con, sites)
+        _write_consensus(con, bam_path, consensus)
         n_reads = _write_observations(con, bam_path, region, min_mapq, sites)
         con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [
             ("bam_path",        bam_path),
@@ -132,6 +137,10 @@ def load_from_crumbs(crumbs_path, region, window=None, L=1):
     hansel_obj : Hansel
     sites : list of dict
         Same contract as load_from_bam.
+    consensus : dict
+        Mapping ``{ref_pos: base}`` for the queried region, built from the
+        per-contig consensus BLOB stored at build time.  Empty dict if the
+        crumbs file pre-dates consensus storage.
     """
     contig, start, stop = _parse_region(region)
 
@@ -165,6 +174,24 @@ def load_from_crumbs(crumbs_path, region, window=None, L=1):
             "WHERE max_site_id >= ? AND min_site_id <= ?",
             (lo_site_id, hi_site_id),
         ).fetchall()
+
+        # Load consensus for this region (table may not exist in older files)
+        consensus = {}
+        try:
+            seq_row = con.execute(
+                "SELECT seq FROM consensus_seq WHERE contig = ?", (contig,)
+            ).fetchone()
+            if seq_row:
+                seq_bytes = seq_row[0]
+                # Slice to the requested region and convert to {ref_pos: base}
+                region_bytes = seq_bytes[start:stop]
+                consensus = {
+                    start + i: chr(b)
+                    for i, b in enumerate(region_bytes)
+                    if b != ord('N')
+                }
+        except sqlite3.OperationalError:
+            pass  # old crumbs file without consensus_seq table
     finally:
         con.close()
 
@@ -199,7 +226,7 @@ def load_from_crumbs(crumbs_path, region, window=None, L=1):
 
         hansel_obj.n_slices += 1
 
-    return hansel_obj, sites
+    return hansel_obj, sites, consensus
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +260,46 @@ def _write_sites(con, sites):
         "INSERT INTO sites (site_id, contig, ref_pos, alleles) VALUES (?, ?, ?, ?)",
         [(i, s["contig"], s["ref_pos"], json.dumps(s["alleles"]))
          for i, s in enumerate(sites)],
+    )
+
+
+def _write_consensus(con, bam_path, consensus):
+    """Store per-contig consensus sequences as compact BLOBs.
+
+    Each contig's consensus is serialised as a ``bytes`` object of length
+    equal to the contig's reference length (obtained from the BAM header).
+    Position ``i`` holds the ASCII code of the majority base at 0-based
+    reference position ``i``, or ``ord('N')`` for uncovered positions.
+
+    Parameters
+    ----------
+    con : sqlite3.Connection
+        Open database connection with the schema already applied.
+    bam_path : str
+        Path to the BAM file — used only to read contig lengths from the header.
+    consensus : dict
+        ``{contig: {ref_pos: base}}`` as returned by ``_discover_variant_sites``.
+    """
+    if not consensus:
+        return
+
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        contig_lengths = dict(zip(bam.references, bam.lengths))
+
+    rows = []
+    for contig, pos_base in consensus.items():
+        length = contig_lengths.get(contig)
+        if length is None:
+            # Fallback: use the highest covered position + 1
+            length = max(pos_base.keys()) + 1 if pos_base else 0
+        arr = bytearray(b'N' * length)
+        for ref_pos, base in pos_base.items():
+            if 0 <= ref_pos < length:
+                arr[ref_pos] = ord(base)
+        rows.append((contig, bytes(arr)))
+
+    con.executemany(
+        "INSERT OR REPLACE INTO consensus_seq (contig, seq) VALUES (?, ?)", rows
     )
 
 

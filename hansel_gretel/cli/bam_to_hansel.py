@@ -159,7 +159,7 @@ def _build_parser():
 def _summarise_single(bam_path, region, args):
     """Load and print a summary for one region."""
     try:
-        hansel_obj, sites = load_from_bam(
+        hansel_obj, sites, _consensus = load_from_bam(
             bam_path,
             region=region,
             min_depth=args.min_depth,
@@ -254,7 +254,7 @@ def main(argv=None):
 
         for region in regions:
             try:
-                hansel_obj, sites = load_from_bam(
+                hansel_obj, sites, _consensus = load_from_bam(
                     args.bam,
                     region=region["region_str"],
                     min_depth=args.min_depth,

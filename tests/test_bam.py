@@ -98,7 +98,7 @@ class TestLoadFromBam:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            hansel_obj, sites = load_from_bam(
+            hansel_obj, sites, _ = load_from_bam(
                 bam,
                 min_depth=5,
                 min_allele_freq=0.01,
@@ -123,7 +123,7 @@ class TestLoadFromBam:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            hansel_obj, sites = load_from_bam(
+            hansel_obj, sites, _ = load_from_bam(
                 bam,
                 min_depth=5,
                 min_allele_freq=0.01,
@@ -149,7 +149,7 @@ class TestLoadFromBam:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            hansel_obj, _ = load_from_bam(
+            hansel_obj, _, __ = load_from_bam(
                 bam,
                 min_depth=5,
                 min_allele_freq=0.01,
@@ -207,7 +207,7 @@ class TestLoadFromBam:
             # the Hansel graph is trivial (no pairs).  Actually the function
             # returns if len(sites) >= 1, so we just check sites is non-empty.
             # Re-read: the function raises only when len(sites)==0.
-            hansel_obj, sites = load_from_bam(
+            hansel_obj, sites, _ = load_from_bam(
                 bam,
                 min_depth=5,
                 min_allele_freq=0.01,
@@ -225,7 +225,7 @@ class TestLoadFromBam:
             bam = _write_bam(reads, tmp)
 
             # window=0: only pairs where sj-si <= 0, i.e. no pairs at all
-            hansel_obj, sites = load_from_bam(
+            hansel_obj, sites, _ = load_from_bam(
                 bam,
                 min_depth=5,
                 min_allele_freq=0.01,
@@ -243,7 +243,7 @@ class TestLoadFromBam:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            _, sites = load_from_bam(
+            _, sites, __ = load_from_bam(
                 bam,
                 min_depth=5,
                 min_allele_freq=0.01,
@@ -271,7 +271,7 @@ class TestFullPipeline:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -292,7 +292,7 @@ class TestFullPipeline:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -313,7 +313,7 @@ class TestFullPipeline:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -338,7 +338,7 @@ class TestFullPipeline:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -356,7 +356,7 @@ class TestFullPipeline:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -384,7 +384,7 @@ class TestScoreHaplotype:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -405,7 +405,7 @@ class TestScoreHaplotype:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -423,7 +423,7 @@ class TestScoreHaplotype:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -440,7 +440,7 @@ class TestScoreHaplotype:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -458,7 +458,7 @@ class TestScoreHaplotype:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
@@ -475,7 +475,7 @@ class TestScoreHaplotype:
 
         with tempfile.TemporaryDirectory() as tmp:
             bam = _write_bam(reads, tmp)
-            h, sites = load_from_bam(
+            h, sites, _ = load_from_bam(
                 bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 

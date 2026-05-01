@@ -9,7 +9,7 @@ captured alongside any minority variants.
 Typical usage::
 
     from hansel_gretel import load_from_bam
-    hansel_obj, sites = load_from_bam("sample.bam")
+    hansel_obj, sites, consensus = load_from_bam("sample.bam")
 
 The returned *sites* list maps each Hansel position index back to the
 original ``(contig, reference_position)`` coordinates so that results can
@@ -30,11 +30,14 @@ _DNA_UNSYMBOLS = ["N", "_"]
 
 def _discover_variant_sites(bam_path, region, min_depth, min_allele_freq,
                              min_mapq, min_baseq):
-    """Phase 1 — pileup scan to find variant sites.
+    """Phase 1 — pileup scan to find variant sites and build a consensus.
 
     Streams every pileup column in *bam_path* (optionally restricted to
     *region*) and returns those positions where at least two distinct bases
     each exceed *min_allele_freq* and the total depth exceeds *min_depth*.
+
+    A consensus (majority base at every covered position, regardless of depth
+    filter) is collected in the same pass and returned alongside the sites.
 
     Parameters
     ----------
@@ -63,8 +66,18 @@ def _discover_variant_sites(bam_path, region, min_depth, min_allele_freq,
                 "ref_pos":  int,           # 0-based reference coordinate
                 "alleles":  dict[str,int], # allele → observed count
             }
+
+    consensus : dict
+        Mapping ``{contig: {ref_pos: base}}`` — the majority base at every
+        pileup column that had at least one read.  Positions with no coverage
+        are absent (callers should default to ``'N'``).  This is used to
+        reconstruct full-length haplotype sequences by filling non-variant
+        positions with the consensus base and substituting variant positions
+        with the path-chosen allele.
     """
     sites = []
+    consensus = {}  # contig → {ref_pos: majority_base}
+
     bam = pysam.AlignmentFile(bam_path, "rb")
     try:
         kwargs = {}
@@ -86,6 +99,13 @@ def _discover_variant_sites(bam_path, region, min_depth, min_allele_freq,
                     continue
                 counts[base] = counts.get(base, 0) + 1
 
+            # Record consensus at every covered position (before depth filter)
+            if counts:
+                ctg = col.reference_name
+                if ctg not in consensus:
+                    consensus[ctg] = {}
+                consensus[ctg][col.reference_pos] = max(counts, key=counts.get)
+
             total = sum(counts.values())
             if total < min_depth:
                 continue
@@ -106,7 +126,7 @@ def _discover_variant_sites(bam_path, region, min_depth, min_allele_freq,
     finally:
         bam.close()
 
-    return sites
+    return sites, consensus
 
 
 def _get_allele_at(read, ref_pos):
@@ -268,13 +288,18 @@ def load_from_bam(bam_path, region=None, min_depth=5, min_allele_freq=0.01,
                 "alleles":  dict[str,int], # allele → read count from pileup
             }
 
+    consensus : dict
+        Mapping ``{contig: {ref_pos: base}}`` — the majority base at every
+        pileup column that had at least one read.  Used by callers to
+        reconstruct full-length haplotype sequences.
+
     Raises
     ------
     ValueError
         When no variant sites are found in the BAM (or the specified region).
     """
-    # --- Phase 1: discover variant sites ---
-    sites = _discover_variant_sites(
+    # --- Phase 1: discover variant sites and build consensus ---
+    sites, consensus = _discover_variant_sites(
         bam_path, region, min_depth, min_allele_freq, min_mapq, min_baseq
     )
     if not sites:
@@ -292,4 +317,4 @@ def load_from_bam(bam_path, region=None, min_depth=5, min_allele_freq=0.01,
     # --- Phase 2: populate graph ---
     _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window)
 
-    return hansel_obj, sites
+    return hansel_obj, sites, consensus

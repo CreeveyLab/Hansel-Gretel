@@ -92,7 +92,8 @@ def _parse_region_strand(region_str):
     """
     if not region_str or ":" not in region_str:
         return region_str, "+"
-    contig, coords = region_str.split(":", 1)
+    # rsplit, not split: contig names may themselves contain a colon.
+    contig, coords = region_str.rsplit(":", 1)
     if "-" not in coords:
         return region_str, "+"
     try:
@@ -194,7 +195,8 @@ def _build_full_seq(path, sites, consensus, region_str):
     if not consensus or not region_str or ":" not in region_str:
         return "".join(str(s) for s in path[1:])
     try:
-        contig, coords = region_str.split(":", 1)
+        # rsplit, not split: contig names may themselves contain a colon.
+        contig, coords = region_str.rsplit(":", 1)
         start_str, end_str = coords.split("-", 1)
         r_start = int(start_str) - 1   # 0-based, inclusive
         r_end   = int(end_str)          # 0-based, exclusive

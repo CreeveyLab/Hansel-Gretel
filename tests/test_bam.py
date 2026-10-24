@@ -43,12 +43,19 @@ def _make_read(name, seq, ref_start, header, mapq=60):
     return a
 
 
-def _write_bam(reads, tmp_dir):
-    """Write *reads* to a sorted, indexed BAM; return the path."""
+def _write_bam(reads, tmp_dir, header=None):
+    """Write *reads* to a sorted, indexed BAM; return the path.
+
+    *header* defaults to the standard single-contig ``chr1`` header used by
+    most tests in this module. Pass an explicit header (matching whatever
+    header the *reads* were constructed against) for tests that need a
+    different reference, e.g. a colon-containing contig name.
+    """
     unsorted = os.path.join(tmp_dir, "unsorted.bam")
     sorted_bam = os.path.join(tmp_dir, "sorted.bam")
 
-    header = _make_header()
+    if header is None:
+        header = _make_header()
     with pysam.AlignmentFile(unsorted, "wb", header=header) as fh:
         for r in reads:
             fh.write(r)
@@ -256,6 +263,77 @@ class TestLoadFromBam:
             assert "ref_pos" in site
             assert "alleles" in site
             assert site["contig"] == _CONTIG
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: region strings with a colon embedded in the contig name
+# (e.g. "asm:bin@contig_1", a pattern produced by some assembly/binning
+# tools). A naive left-to-right split on ":" truncates the contig name and
+# either crashes or silently misparses the coordinates. See bam.py's
+# _parse_region_to_fetch_kwargs, which splits from the right instead.
+# ---------------------------------------------------------------------------
+
+_COLON_CONTIG = "asm:bin_NA@contig_1"
+_COLON_CONTIG_LEN = 1000
+
+
+def _make_colon_header():
+    return pysam.AlignmentHeader.from_dict({
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": _COLON_CONTIG, "LN": _COLON_CONTIG_LEN}],
+    })
+
+
+class TestRegionStringWithColonInContigName:
+
+    def test_region_mode_finds_same_sites_as_whole_file_mode(self):
+        """A region string built from a colon-containing contig name must
+        parse to the same variant sites as scanning the whole file."""
+        header = _make_colon_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp, header=header)
+
+            _, whole_file_sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+            region = "{}:1-{}".format(_COLON_CONTIG, _COLON_CONTIG_LEN)
+            _, region_sites, _ = load_from_bam(
+                bam, region=region,
+                min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        assert len(whole_file_sites) == 2
+        assert len(region_sites) == 2, (
+            "Region string with a colon-containing contig name lost or "
+            "misparsed the variant sites found in whole-file mode"
+        )
+
+        whole_file_positions = {s["ref_pos"] for s in whole_file_sites}
+        region_positions = {s["ref_pos"] for s in region_sites}
+        assert region_positions == whole_file_positions
+
+        for site in region_sites:
+            assert site["contig"] == _COLON_CONTIG, (
+                "Contig name was truncated by region-string parsing"
+            )
+
+    def test_region_mode_does_not_raise(self):
+        """Loading with a colon-containing-contig region string must not
+        raise (regression for the pysam.pileup(region=...) crash path)."""
+        header = _make_colon_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp, header=header)
+            region = "{}:1-{}".format(_COLON_CONTIG, _COLON_CONTIG_LEN)
+            # Should not raise ValueError("too many values to unpack ...")
+            load_from_bam(
+                bam, region=region,
+                min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
 
 
 # ---------------------------------------------------------------------------

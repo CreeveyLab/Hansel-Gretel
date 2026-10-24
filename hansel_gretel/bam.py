@@ -48,6 +48,29 @@ _DNA_SYMBOLS = ["A", "C", "G", "T", "N", "_"]
 _DNA_UNSYMBOLS = ["N", "_"]
 
 
+def _parse_region_to_fetch_kwargs(region):
+    """Parse a samtools-style ``"contig:start-stop"`` region string.
+
+    Splits from the right (``rsplit(":", 1)``) rather than the left, so
+    contig names that themselves contain a colon (e.g. ``"asm:bin@contig_1"``,
+    a naming convention some assembly/binning tools produce) are not
+    truncated. Only the trailing ``start-stop`` segment is treated as
+    coordinates; everything before the last colon is the contig name.
+
+    Returns a dict suitable for ``pysam.AlignmentFile.pileup(**kwargs)`` or
+    ``.fetch(**kwargs)`` — i.e. separate ``contig``/``start``/``stop`` keys,
+    never a combined ``region=`` string, since pysam's own region-string
+    parsing has the same left-to-right ambiguity this function avoids.
+    """
+    if region is None:
+        return {}
+    if ":" not in region:
+        return {"contig": region}
+    contig, coords = region.rsplit(":", 1)
+    start_str, stop_str = coords.split("-", 1)
+    return {"contig": contig, "start": int(start_str) - 1, "stop": int(stop_str)}
+
+
 def _discover_variant_sites(bam_path, region, min_depth, min_allele_freq,
                              min_mapq, min_baseq):
     """Phase 1 — pileup scan to find variant sites and build a consensus.
@@ -100,9 +123,7 @@ def _discover_variant_sites(bam_path, region, min_depth, min_allele_freq,
 
     bam = pysam.AlignmentFile(bam_path, "rb")
     try:
-        kwargs = {}
-        if region is not None:
-            kwargs["region"] = region
+        kwargs = _parse_region_to_fetch_kwargs(region)
 
         for col in bam.pileup(
             min_mapping_quality=min_mapq,
@@ -192,19 +213,7 @@ def _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window):
 
     bam = pysam.AlignmentFile(bam_path, "rb")
     try:
-        fetch_kwargs = {}
-        if region is not None:
-            if ":" in region:
-                parts = region.split(":")
-                contig = parts[0]
-                coords = parts[1].split("-")
-                fetch_kwargs = {
-                    "contig": contig,
-                    "start": int(coords[0]) - 1,
-                    "stop": int(coords[1]),
-                }
-            else:
-                fetch_kwargs = {"contig": region}
+        fetch_kwargs = _parse_region_to_fetch_kwargs(region)
 
         for read in bam.fetch(**fetch_kwargs):
             if read.is_unmapped or read.mapping_quality < min_mapq:

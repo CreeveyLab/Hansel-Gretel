@@ -410,18 +410,25 @@ def _region_to_fetch_kwargs(region):
     if region is None:
         return {}
     if ":" in region:
-        contig, coords = region.split(":", 1)
+        # rsplit, not split: contig names may themselves contain a colon
+        # (e.g. "asm:bin@contig_1"), so only the trailing start-stop segment
+        # after the *last* colon should be treated as coordinates.
+        contig, coords = region.rsplit(":", 1)
         start, stop = coords.split("-", 1)
         return {"contig": contig, "start": int(start) - 1, "stop": int(stop)}
     return {"contig": region}
 
 
 def _parse_region(region):
-    """Parse ``"contig:start-stop"`` → ``(contig, start_0based, stop_exclusive)``."""
+    """Parse ``"contig:start-stop"`` → ``(contig, start_0based, stop_exclusive)``.
+
+    Splits from the right so contig names containing their own colon are
+    not truncated -- see ``_region_to_fetch_kwargs``.
+    """
     if ":" not in region:
         raise ValueError(
             "Crumbs region queries require contig:start-stop format, got {!r}.".format(region)
         )
-    contig, coords = region.split(":", 1)
+    contig, coords = region.rsplit(":", 1)
     start_str, stop_str = coords.split("-", 1)
     return contig, int(start_str) - 1, int(stop_str)

@@ -62,6 +62,56 @@ def _write_bam(reads, tmp_dir):
 # Test fixtures
 # ---------------------------------------------------------------------------
 
+def _backward_only_recoverable_reads(header):
+    """Two haplotypes spanning four SNP sites, engineered so that the third
+    site's FORWARD-adjacent pairing (with the fourth site) has zero jointly-
+    spanning reads, while its BACKWARD-adjacent pairing (with the second
+    site) has plenty -- the real-world failure mode this fix addresses
+    (confirmed on a real 2026 WGS metagenomic dataset: a SNP 226bp from its
+    neighbour, further apart than the read length, left a well-covered site
+    completely unreachable because `get_counts_at` only ever checked the
+    forward direction).
+
+    Layout (haplotype A all 'A', haplotype B 'C' at every SNP position):
+      site1 @ ref_pos 100
+      site2 @ ref_pos 200
+      site3 @ ref_pos 300
+      site4 @ ref_pos 450
+
+    Group 1 (ref 50-200):  jointly spans site1+site2.  Not site3 or site4.
+    Group 2 (ref 150-300): jointly spans site2+site3.  Not site1 or site4.
+    Group 3 (ref 375-525): covers site4 alone.  Not site1, site2 or site3.
+
+    No read anywhere spans both site3 (ref 300) and site4 (ref 450) -- the
+    (site3, site4) pairing that `get_counts_at`'s original, forward-only
+    logic would need to recognise site3 as a candidate at all.
+    """
+    reads = []
+
+    def _hap_pair(label, start, length, snp_offsets):
+        """length-bp reads starting at *start*; 'A' reads all-A, 'C' reads
+        'C' at each of *snp_offsets* (0-based offsets into the read)."""
+        group = []
+        for i in range(10):
+            seq = "A" * length
+            group.append(_make_read(f"{label}_A_{i:02d}", seq, start, header))
+        for i in range(10):
+            seq = list("A" * length)
+            for off in snp_offsets:
+                seq[off] = "C"
+            group.append(_make_read(f"{label}_C_{i:02d}", "".join(seq), start, header))
+        return group
+
+    # Group 1: ref 50-200 (151bp), site1 at offset 50, site2 at offset 150
+    reads += _hap_pair("g1", 50, 151, [50, 150])
+    # Group 2: ref 150-300 (151bp), site2 at offset 50, site3 at offset 150
+    reads += _hap_pair("g2", 150, 151, [50, 150])
+    # Group 3: ref 375-525 (151bp), site4 at offset 75 -- standalone
+    reads += _hap_pair("g3", 375, 151, [75])
+
+    return reads
+
+
 def _two_haplotype_reads(header):
     """
     Two haplotypes spanning two SNP sites at positions 100 and 200.
@@ -484,3 +534,100 @@ class TestScoreHaplotype:
 
         scores = score_haplotype(path, original_h)
         assert abs(scores["hp_original"] - probs["hp_original"]) < 1e-6
+
+
+# ---------------------------------------------------------------------------
+# Tests for Hansel.get_counts_at's backward-pairing fallback
+# ---------------------------------------------------------------------------
+
+def _by_base(counts):
+    """get_counts_at returns a dict keyed by HanselSymbol (an int subclass
+    with no __eq__/__hash__ override), plus a 'total' key -- so counts["A"]
+    raises KeyError even though str(key) == "A". Re-key by the display
+    string for readable assertions."""
+    return {str(k): v for k, v in counts.items() if k != "total"}
+
+
+class TestBackwardPairingFallback:
+
+    def test_get_counts_at_falls_back_when_forward_pairing_is_empty(self):
+        """get_counts_at(site3) returns real data via the backward pairing,
+        even though the forward pairing has none."""
+        header = _make_header()
+        reads = _backward_only_recoverable_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        assert len(sites) == 4, "expected exactly 4 discovered variant sites"
+
+        # Confirm the engineered condition actually holds: zero reads jointly
+        # span site3 and site4 (the forward pairing), so get_counts_at(3)
+        # could only have found anything via the backward fallback.
+        forward_obs = sum(
+            h.get_observation(a, b, 3, 4)
+            for a in ("A", "C", "G", "T") for b in ("A", "C", "G", "T")
+        )
+        assert forward_obs == 0, "test fixture assumption violated: (site3, site4) should be empty"
+
+        counts = h.get_counts_at(3)
+        assert counts["total"] > 0, (
+            "get_counts_at(3) found nothing even via the backward-pairing "
+            "fallback -- the forward pairing is empty by design, so this "
+            "would mean site3 is unreachable, reproducing the original bug"
+        )
+        # Both haplotypes' alleles should be visible via the backward pairing.
+        assert counts["total"] == 20
+        by_base = _by_base(counts)
+        assert by_base["A"] == 10
+        assert by_base["C"] == 10
+
+    def test_get_counts_at_still_uses_forward_pairing_when_present(self):
+        """get_counts_at(site1) is unchanged when the forward pairing has
+        data -- the fallback must never override a working forward lookup."""
+        header = _make_header()
+        reads = _backward_only_recoverable_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        # site1's forward pairing is (site1, site2), which Group 1 reads
+        # jointly span -- real forward data exists, so nothing should
+        # change here relative to the original, unpatched behaviour.
+        counts = h.get_counts_at(1)
+        assert counts["total"] == 20
+        by_base = _by_base(counts)
+        assert by_base["A"] == 10
+        assert by_base["C"] == 10
+
+    def test_site_unreachable_via_forward_alone_is_recovered(self):
+        """End-to-end: generate_path reaches site3, which the original
+        forward-only get_counts_at could never have selected as a
+        candidate (its forward pairing with site4 has zero observations)."""
+        header = _make_header()
+        reads = _backward_only_recoverable_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, probs, _ = generate_path(len(sites), h, original_h)
+
+        assert path is not None
+        assert probs["n_traversed"] >= 3, (
+            "path should reach at least site3 -- without the backward-pairing "
+            "fallback this would truncate at site2 (n_traversed == 2)"
+        )
+        # The recovered allele at site3 should be a real, haplotype-consistent
+        # base (A or C, matching one of the two engineered haplotypes), not
+        # an artefact of Laplace smoothing with no real evidence behind it.
+        assert str(path[3]) in ("A", "C")

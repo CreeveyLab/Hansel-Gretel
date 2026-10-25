@@ -12,6 +12,7 @@ import pytest
 import pysam
 
 from hansel_gretel import load_from_bam, generate_path, reweight_hansel_from_path, score_haplotype
+from hansel_gretel import detect_breakpoints, extract_segment_hansel
 from hansel_gretel.hansel import Hansel
 
 
@@ -698,3 +699,132 @@ class TestMarginalOfAtCrossMatrixFallback:
         h = _make_cross_pairing_matrix()
         value = h.get_marginal_of_at(h.symbols_d["G"], 2)
         assert 0.0 < value < 1.0
+
+
+# ---------------------------------------------------------------------------
+# Tests for detect_breakpoints / extract_segment_hansel (segmented
+# reconstruction across true coverage gaps)
+# ---------------------------------------------------------------------------
+
+class TestDetectBreakpoints:
+
+    def test_finds_the_one_true_gap(self):
+        """_backward_only_recoverable_reads has sites 1-2-3 linked and site 4
+        isolated (gap between site3 and site4) -- detect_breakpoints should
+        report exactly two segments: (1,3) and (4,4)."""
+        header = _make_header()
+        reads = _backward_only_recoverable_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        assert len(sites) == 4
+        segments = detect_breakpoints(h, len(sites))
+        assert segments == [(1, 3), (4, 4)]
+
+    def test_gap_free_region_is_one_segment(self):
+        """A region with no true gaps (both sites linked by real reads)
+        reports a single segment spanning the whole region -- no regression
+        for the ordinary, non-segmented case."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        segments = detect_breakpoints(h, len(sites))
+        assert segments == [(1, len(sites))]
+
+
+class TestExtractSegmentHansel:
+
+    def test_non_terminal_segment_preserves_pairwise_counts(self):
+        """Slicing out segment (1,3) from _backward_only_recoverable_reads
+        must preserve the real (1,2) and (2,3) pairwise observations
+        unchanged -- extract_segment_hansel must not lose or alter evidence
+        for the positions it actually covers."""
+        header = _make_header()
+        reads = _backward_only_recoverable_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        seg_h = extract_segment_hansel(h, 1, 3, len(sites))
+
+        for a in ("A", "C", "G", "T"):
+            for b in ("A", "C", "G", "T"):
+                assert seg_h.get_observation(a, b, 1, 2) == h.get_observation(a, b, 1, 2)
+                assert seg_h.get_observation(a, b, 2, 3) == h.get_observation(a, b, 2, 3)
+
+    def test_non_terminal_segment_can_complete_a_full_traversal(self):
+        """generate_path on the extracted non-terminal segment (1,3) should
+        reach all 3 of its own sites -- the synthetic sentinel at the
+        segment's own last position must let the path complete, not
+        truncate, even though site 3 has no real forward link beyond the
+        segment (there is no site 4 inside it)."""
+        header = _make_header()
+        reads = _backward_only_recoverable_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        seg_h = extract_segment_hansel(h, 1, 3, len(sites))
+        original_seg_h = seg_h.copy()
+        path, probs, _ = generate_path(3, seg_h, original_seg_h)
+
+        assert path is not None
+        assert probs["n_traversed"] == 3
+        assert probs["truncated"] is False
+
+    def test_terminal_segment_matches_full_region_behaviour(self):
+        """The terminal segment (4,4) of a 4-site region behaves exactly
+        like loading that same single site as its own full region.
+
+        In this fixture, site4 is deliberately isolated (Group 3's reads
+        span only that one site), and _populate_hansel discards any read
+        that spans fewer than 2 variant sites -- the matrix therefore has
+        zero pairwise data for site4 either way, so BOTH routes correctly
+        return no haplotype. This is not a bug in extract_segment_hansel:
+        a genuinely isolated single site has no co-occurrence evidence for
+        Gretel's algorithm to use, however it's reached. Confirmed by
+        directly querying site4's own narrow coordinate range (ref
+        400-500) as a fresh, independent region load: it returns the
+        identical (None, None) result.
+        """
+        header = _make_header()
+        reads = _backward_only_recoverable_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            h, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+            seg_h = extract_segment_hansel(h, 4, 4, len(sites))
+            original_seg_h = seg_h.copy()
+            seg_path, seg_probs, _ = generate_path(1, seg_h, original_seg_h)
+
+            # Equivalent direct query: site4's own narrow region, loaded
+            # completely independently of the 4-site region/segmentation.
+            direct_h, direct_sites, _ = load_from_bam(
+                bam, region=f"{_CONTIG}:400-500",
+                min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+            direct_original_h = direct_h.copy()
+            direct_path, direct_probs, _ = generate_path(
+                len(direct_sites), direct_h, direct_original_h
+            )
+
+        assert seg_path is None and seg_probs is None
+        assert direct_path is None and direct_probs is None

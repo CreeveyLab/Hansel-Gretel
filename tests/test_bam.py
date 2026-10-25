@@ -12,6 +12,7 @@ import pytest
 import pysam
 
 from hansel_gretel import load_from_bam, generate_path, reweight_hansel_from_path, score_haplotype
+from hansel_gretel.hansel import Hansel
 
 
 # ---------------------------------------------------------------------------
@@ -631,3 +632,69 @@ class TestBackwardPairingFallback:
         # base (A or C, matching one of the two engineered haplotypes), not
         # an artefact of Laplace smoothing with no real evidence behind it.
         assert str(path[3]) in ("A", "C")
+
+
+# ---------------------------------------------------------------------------
+# Tests for get_marginal_of_at's own backward-pairing fallback
+# ---------------------------------------------------------------------------
+
+def _make_cross_pairing_matrix():
+    """A hand-built 3-position matrix where position 2's FORWARD pairing
+    (2,3) has data but is missing symbol 'T', while its BACKWARD pairing
+    (1,2) has 'T' but not 'A' or 'C'.
+
+    Reproduces the exact real-world crash this fixes: generate_path can
+    select a candidate at a position via its BACKWARD pairing (when that
+    position's forward pairing is empty -- see get_counts_at), but when
+    get_marginal_of_at(candidate, position) is later called against a
+    DIFFERENT matrix (as generate_path does, scoring original_hansel
+    against a symbol chosen via the working, reweighted hansel) whose own
+    forward pairing happens to have SOME data, the original (unfixed)
+    get_marginal_of_at would KeyError: the candidate is genuinely absent
+    from that pairing's own dict, even though it's observed elsewhere in
+    the same matrix.
+    """
+    symbols = ["A", "C", "G", "T", "N", "_"]
+    unsymbols = ["N", "_"]
+    h = Hansel.init_matrix(symbols, unsymbols, 3)
+    # pair (1,2): position 2's BACKWARD pairing -- has 'T', not 'A'/'C'
+    h.add_observation("A", "T", 1, 2)
+    h.add_observation("G", "T", 1, 2)
+    # pair (2,3): position 2's FORWARD pairing -- has 'A'/'C', not 'T'
+    h.add_observation("A", "G", 2, 3)
+    h.add_observation("C", "G", 2, 3)
+    return h
+
+
+class TestMarginalOfAtCrossMatrixFallback:
+
+    def test_forward_present_symbols_unaffected(self):
+        """Symbols already found via the forward pairing are unchanged.
+
+        get_marginal_of_at's `of_symbol` is documented as a HanselSymbol
+        (an int under the hood, with no __eq__/__hash__ override), not a
+        plain string -- `h.symbols_d[base]` gives the matching int.
+        """
+        h = _make_cross_pairing_matrix()
+        assert h.get_marginal_of_at(h.symbols_d["A"], 2) == 1 / 2
+        assert h.get_marginal_of_at(h.symbols_d["C"], 2) == 1 / 2
+
+    def test_backward_only_symbol_does_not_raise(self):
+        """A symbol absent from the forward pairing but present in the
+        backward pairing is found via the backward fallback, not a
+        KeyError -- this is the exact crash this fix addresses."""
+        h = _make_cross_pairing_matrix()
+        value = h.get_marginal_of_at(h.symbols_d["T"], 2)
+        assert value == 2 / 2, (
+            "T is observed twice via the backward pairing (1,2) and should "
+            "be found there once the forward pairing (2,3) -- which has "
+            "real data but not T -- is checked and found not to contain it"
+        )
+
+    def test_symbol_absent_from_both_pairings_returns_smoothed_value(self):
+        """A symbol in neither pairing gets a smoothed, non-zero estimate
+        instead of a KeyError or a literal 0.0 (which would break any
+        log10(...) caller)."""
+        h = _make_cross_pairing_matrix()
+        value = h.get_marginal_of_at(h.symbols_d["G"], 2)
+        assert 0.0 < value < 1.0

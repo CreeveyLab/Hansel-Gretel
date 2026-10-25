@@ -480,9 +480,41 @@ class Hansel(np.ndarray):
             `at_symbol` being equal to `of_symbol`. Alternatively, the
             proportion of all symbols observed at `at_symbol` being equal
             to `of_symbol`.
+
+        Notes
+        -----
+        `of_symbol` is normally guaranteed to be a key of `get_counts_at`'s
+        result, since callers (e.g. :meth:`get_edge_weights_at`) only ever
+        select a symbol that call already returned. That guarantee breaks
+        in exactly one situation: this method is called on a *different*,
+        unreweighted copy of the matrix than the one the symbol was
+        selected from (as :func:`hansel_gretel.algorithm.generate_path`
+        does, scoring `original_hansel` against a symbol chosen via the
+        working, reweighted `hansel`). After reweighting empties the
+        working matrix's forward-adjacent pairing at this position,
+        `get_counts_at`'s backward fallback can select a symbol from the
+        backward-adjacent pairing instead -- a completely different matrix
+        cell from the *unreweighted* matrix's own forward-first lookup,
+        with no subset relationship between the two (unlike the ordinary
+        forward-vs-forward case, where reweighting can only remove
+        evidence, never introduce a symbol absent from the original).
+        Check the backward pairing explicitly for `of_symbol` before
+        falling back to a smoothed estimate, so this never raises.
         """
         marginal = self.get_counts_at(at_symbol)
-        return marginal[of_symbol] / marginal["total"]
+        if of_symbol in marginal:
+            return marginal[of_symbol] / marginal["total"]
+
+        if at_symbol > 1:
+            backward = self.__counts_at_backward(at_symbol)
+            if of_symbol in backward:
+                return backward[of_symbol] / backward["total"]
+
+        # Never observed via either pairing at this position in this
+        # matrix. A literal zero would break every log10(...) caller;
+        # use the same Laplace-style smoothing __estimate_conditional
+        # already relies on elsewhere, rather than crash.
+        return 1.0 / (len(self.valid_symbols_i) + marginal["total"])
 
     def get_edge_weights_at(self, symbol_pos, current_path, debug=False):
         """Get the outgoing weighted edges at some position, given a path to that position.

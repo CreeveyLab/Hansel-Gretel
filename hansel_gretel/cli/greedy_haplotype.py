@@ -28,6 +28,7 @@ from hansel_gretel import (
     parse_gtf, filter_by_ids, filter_by_attr, filter_by_table, score_haplotype,
     count_decisive_reads, detect_breakpoints, extract_segment_hansel, NoVariantSites,
 )
+from hansel_gretel.bam import _parse_region_to_fetch_kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -71,8 +72,15 @@ def _count_reads(args, region_str):
     """
     if not args.bam:
         return 0
+    # Must not pass region_str directly as region=... : pysam's own region-
+    # string parsing does a left-to-right split on ":", which truncates a
+    # contig name that itself contains a colon -- the same failure mode the
+    # colon-in-contig-name fix addresses elsewhere, but this call site was
+    # missed because it goes straight to pysam rather than through any of
+    # hansel-gretel's own parsing. Use the same rsplit-based kwargs here too.
+    fetch_kwargs = _parse_region_to_fetch_kwargs(region_str)
     with pysam.AlignmentFile(args.bam, "rb") as bam:
-        return bam.count(region=region_str, read_callback="nofilter")
+        return bam.count(read_callback="nofilter", **fetch_kwargs)
 
 
 _COMP = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")

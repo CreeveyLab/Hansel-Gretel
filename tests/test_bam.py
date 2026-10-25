@@ -7,6 +7,7 @@ BAM (+ index) to a temp directory and then exercises load_from_bam.
 
 import os
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 import pysam
@@ -423,6 +424,33 @@ class TestRegionStringWithColonInContigName:
             f"length of {len(seq)}, consistent with the old split(':', 1) "
             "bug silently falling back to the bare traversed-path length"
         )
+
+    def test_count_reads_handles_colon_contig_region(self):
+        """_count_reads passes region_str straight to pysam's own
+        bam.count(region=...), which does its own left-to-right colon split
+        internally -- completely bypassing hansel-gretel's rsplit-based
+        parsing, since this call never goes through load_from_bam at all.
+
+        Found via a real pipeline run: every NoVariantSites region on a
+        colon-containing contig crashed here with pysam's
+        "ValueError: too many values to unpack (expected 2)", because
+        _count_reads is called specifically inside the NoVariantSites
+        handler to still report read depth for an otherwise-clean "no
+        variants" result. This was never caught by earlier colon-fix tests
+        because they all exercise load_from_bam, not this CLI-only helper.
+        """
+        from hansel_gretel.cli.greedy_haplotype import _count_reads
+
+        header = _make_colon_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp, header=header)
+            region = "{}:1-{}".format(_COLON_CONTIG, _COLON_CONTIG_LEN)
+            args = SimpleNamespace(bam=bam)
+            n_reads = _count_reads(args, region)
+
+        assert n_reads == len(reads)
 
 
 # ---------------------------------------------------------------------------

@@ -387,6 +387,43 @@ class TestRegionStringWithColonInContigName:
                 min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
             )
 
+    def test_build_segment_seq_parses_colon_contig_region(self):
+        """_build_segment_seq (the segmented-reconstruction CLI helper) must
+        also rsplit on ":", not split -- it postdates the original fix (it
+        was added by the segment-haplotypes feature, which was written
+        before that fix existed) and was found, on rebasing the two
+        together, to still use the old split(":", 1), silently falling
+        back to an unpadded, un-N-masked short sequence instead of the
+        full-region-length output with other positions masked.
+
+        With the fix, the output must be the FULL region length (proving
+        the region string parsed correctly), not just the length of the
+        traversed path.
+        """
+        from hansel_gretel.cli.greedy_haplotype import _build_segment_seq
+
+        header = _make_colon_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp, header=header)
+            h, sites, consensus = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        original_h = h.copy()
+        path, probs, _ = generate_path(len(sites), h, original_h)
+        assert path is not None
+
+        region = "{}:1-{}".format(_COLON_CONTIG, _COLON_CONTIG_LEN)
+        seq = _build_segment_seq(path, sites, sites, consensus, region)
+
+        assert len(seq) == _COLON_CONTIG_LEN, (
+            "expected the full region length (parsing succeeded); got a "
+            f"length of {len(seq)}, consistent with the old split(':', 1) "
+            "bug silently falling back to the bare traversed-path length"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Integration tests: load_from_bam → generate_path → reweight_hansel_from_path

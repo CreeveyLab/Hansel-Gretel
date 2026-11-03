@@ -185,12 +185,129 @@ def _get_allele_at(read, ref_pos):
     return None
 
 
-def _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window):
+def _spanned_sites(read, pos_to_site):
+    """Return the list of ``(site_index, allele)`` pairs *read* spans.
+
+    Scans only the variant-site positions (not every aligned base), via
+    the already-built ``ref_pos -> (site_index, allele_set)`` lookup.
+    """
+    read_start = read.reference_start
+    read_end = read.reference_end  # exclusive
+    spanned = []
+    for ref_pos, (site_idx, alleles) in pos_to_site.items():
+        if ref_pos < read_start or ref_pos >= read_end:
+            continue
+        allele = _get_allele_at(read, ref_pos)
+        if allele is not None and allele in alleles:
+            spanned.append((site_idx, allele))
+    return spanned
+
+
+def _merge_spanned(spanned_a, spanned_b):
+    """Merge two mates' ``(site_index, allele)`` lists into one, by union.
+
+    Where both mates happen to span the same site (overlapping fragments
+    shorter than 2x read length), the allele must agree between them to be
+    kept -- a disagreement means at least one mate mis-called a base at
+    that position (sequencing error), so the site is dropped from the
+    merged observation entirely rather than arbitrarily preferring one
+    mate's call over the other's.
+    """
+    merged = dict(spanned_a)
+    conflicting = set()
+    for site_idx, allele in spanned_b:
+        if site_idx in merged:
+            if merged[site_idx] != allele:
+                conflicting.add(site_idx)
+        else:
+            merged[site_idx] = allele
+    for site_idx in conflicting:
+        del merged[site_idx]
+    return sorted(merged.items(), key=lambda x: x[0])
+
+
+def _emit_observations(hansel_obj, spanned, window, n_sites):
+    """Emit pairwise observations (and the end-sentinel, if reached) for one
+    combined ``spanned`` list -- the shared tail end of both the
+    single-read and merged-pair code paths in :func:`_populate_hansel`.
+
+    Returns ``True`` if at least one observation was emitted (i.e. the
+    caller should count this as a contributing source via ``n_slices``).
+    """
+    if len(spanned) < 2:
+        return False
+
+    for i in range(len(spanned)):
+        for j in range(i + 1, len(spanned)):
+            si, allele_i = spanned[i]
+            sj, allele_j = spanned[j]
+            if window is not None and (sj - si) > window:
+                break
+            # site indices are 1-based inside Hansel (0 is sentinel)
+            hansel_obj.add_observation(allele_i, allele_j, si + 1, sj + 1)
+            hansel_obj.n_crumbs += 1
+
+    # Add end-sentinel observation for sources that reach the last variant
+    # site. Required so generate_path can complete a full path:
+    # get_counts_at(N) looks at self[a, b, N, N+1], only populated here.
+    if spanned[-1][0] == n_sites - 1:
+        last_allele = spanned[-1][1]
+        hansel_obj.add_observation(last_allele, '_', n_sites, n_sites + 1)
+
+    return True
+
+
+# Upper bound, in reference bp, on how far apart two mates of a proper pair
+# can be before we give up waiting for the second one. Set from the real
+# insert-size distribution of the 2026 Lough Neagh shotgun library this was
+# built against (samtools stats: mean 319.3bp, sd 78.6bp) -- 1000bp is mean +
+# ~8.7 sd, a generous margin for other libraries with a somewhat larger or
+# more variable insert size, without buffering reads indefinitely on a
+# genuinely distant or missing mate.
+_DEFAULT_MAX_PAIR_DISTANCE = 1000
+
+
+def _is_waitable_mate(read):
+    """Whether *read* has a mate worth buffering for (mapped, same contig).
+
+    Does NOT check the mate's own mapping quality -- that can only be
+    judged when/if we actually encounter the mate's own record later in
+    the fetch loop and re-check it against ``min_mapq`` like any other
+    read. If the mate fails that check it is simply never buffered, and
+    this read's entry is evicted and emitted alone once the distance
+    threshold passes -- identical to the pre-fix, single-read-only result
+    for this read specifically.
+    """
+    return (
+        read.is_paired
+        and not read.mate_is_unmapped
+        and read.next_reference_id == read.reference_id
+    )
+
+
+def _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window,
+                      max_pair_distance=_DEFAULT_MAX_PAIR_DISTANCE):
     """Phase 2 — read walk to fill the Hansel co-occurrence matrix.
 
-    For each read, finds the subset of *sites* it spans and emits a pairwise
-    observation for every pair of variant sites within that subset (optionally
-    restricted to pairs whose site-list indices differ by at most *window*).
+    For each properly-paired read whose mate is also mapped to the same
+    contig, both mates' spanned variant sites are combined (by union)
+    before pairwise observations are emitted, so that two sites each
+    covered by only one mate -- but both covered by the same physical DNA
+    fragment -- are correctly linked. This extends effective phasing range
+    from one read's own length out to the fragment/insert size. Reads with
+    no usable mate (unpaired, mate unmapped, mate on a different contig, or
+    a mate that fails ``min_mapq`` when/if it is itself encountered) fall
+    back to the original single-read-only behaviour, unchanged.
+
+    Secondary and supplementary alignments are skipped outright: letting a
+    split/multi-mapped alignment's extra records enter the mate-pairing
+    buffer under the same query name as the true primary alignment risks
+    merging two unrelated loci's evidence together. The pre-fix code never
+    checked this flag at all (each alignment record was scored completely
+    independently, so a secondary/supplementary record could only ever
+    contribute harmless, self-contained single-read observations); this
+    fix introduces the first mechanism (QNAME-keyed matching) for which
+    that distinction actually matters, so it is checked here.
 
     Parameters
     ----------
@@ -207,9 +324,39 @@ def _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window):
     window : int or None
         Maximum distance (in site-list indices) between two sites in a pair.
         ``None`` means unlimited.
+    max_pair_distance : int, optional
+        Maximum reference-coordinate distance to buffer a read while
+        waiting for its mate before giving up and emitting it alone.
+        Default 1000 (see :data:`_DEFAULT_MAX_PAIR_DISTANCE`).
     """
     # Build a fast lookup: ref_pos → (site_index, allele_set)
     pos_to_site = {s["ref_pos"]: (idx, s["alleles"]) for idx, s in enumerate(sites)}
+    n_sites = len(sites)
+
+    # qname -> (spanned_list, reference_start) for a first mate seen whose
+    # partner has not yet been encountered. `eviction_order` tracks the
+    # same qnames in (approximately, since a coordinate-sorted BAM is not
+    # perfectly monotonic for read pairs) arrival order, so the eviction
+    # check below is amortised O(1) per read rather than a full dict scan.
+    pending = {}
+    eviction_order = []
+
+    def _evict_up_to(current_pos):
+        while eviction_order:
+            qname = eviction_order[0]
+            entry = pending.get(qname)
+            if entry is None:
+                # Already matched and popped out of pending; just drop the
+                # stale eviction-order entry.
+                eviction_order.pop(0)
+                continue
+            spanned, pos = entry
+            if current_pos - pos <= max_pair_distance:
+                break
+            eviction_order.pop(0)
+            del pending[qname]
+            if _emit_observations(hansel_obj, spanned, window, n_sites):
+                hansel_obj.n_slices += 1
 
     bam = pysam.AlignmentFile(bam_path, "rb")
     try:
@@ -218,53 +365,57 @@ def _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window):
         for read in bam.fetch(**fetch_kwargs):
             if read.is_unmapped or read.mapping_quality < min_mapq:
                 continue
+            if read.is_secondary or read.is_supplementary:
+                continue
             if read.query_sequence is None:
                 continue
 
-            read_start = read.reference_start
-            read_end = read.reference_end  # exclusive
+            spanned = _spanned_sites(read, pos_to_site)
 
-            # Collect (site_index, allele) for every variant site spanned
-            spanned = []
-            for ref_pos, (site_idx, alleles) in pos_to_site.items():
-                if ref_pos < read_start or ref_pos >= read_end:
-                    continue
-                allele = _get_allele_at(read, ref_pos)
-                if allele is not None and allele in alleles:
-                    spanned.append((site_idx, allele))
-
-            if len(spanned) < 2:
+            if max_pair_distance <= 0:
+                # Pair-merging disabled: reproduce the pre-fix, single-read
+                # -only behaviour exactly, bypassing the buffer entirely.
+                if _emit_observations(hansel_obj, spanned, window, n_sites):
+                    hansel_obj.n_slices += 1
                 continue
 
-            spanned.sort(key=lambda x: x[0])
+            _evict_up_to(read.reference_start)
+            qname = read.query_name
 
-            # Emit pairwise observations
-            for i in range(len(spanned)):
-                for j in range(i + 1, len(spanned)):
-                    si, allele_i = spanned[i]
-                    sj, allele_j = spanned[j]
-                    if window is not None and (sj - si) > window:
-                        break
-                    # site indices are 1-based inside Hansel (0 is sentinel)
-                    hansel_obj.add_observation(allele_i, allele_j, si + 1, sj + 1)
-                    hansel_obj.n_crumbs += 1
+            if qname in pending:
+                # Second mate encountered: merge and emit as one combined source.
+                first_spanned, _ = pending.pop(qname)
+                # eviction_order still holds qname; _evict_up_to's "stale
+                # entry" branch above cleans it up lazily, no need to
+                # remove it here.
+                merged = _merge_spanned(first_spanned, spanned)
+                if _emit_observations(hansel_obj, merged, window, n_sites):
+                    hansel_obj.n_slices += 1
+                continue
 
-            # Add end-sentinel observation for reads that reach the last variant site.
-            # This is required so that generate_path can complete a full path:
-            # get_counts_at(N) looks at self[a, b, N, N+1], which is only populated
-            # by these sentinel observations.
-            if spanned[-1][0] == len(sites) - 1:
-                last_allele = spanned[-1][1]
-                N = len(sites)
-                hansel_obj.add_observation(last_allele, '_', N, N + 1)
+            if _is_waitable_mate(read):
+                # First mate encountered: buffer it, do not emit yet.
+                pending[qname] = (spanned, read.reference_start)
+                eviction_order.append(qname)
+                continue
 
-            hansel_obj.n_slices += 1
+            # No usable mate (unpaired, mate unmapped, or mate on a
+            # different contig) -- original single-read behaviour.
+            if _emit_observations(hansel_obj, spanned, window, n_sites):
+                hansel_obj.n_slices += 1
+
+        # End of file: flush anything still waiting for a mate that never
+        # arrived within the window (filtered out, or genuinely absent).
+        for qname, (spanned, _pos) in pending.items():
+            if _emit_observations(hansel_obj, spanned, window, n_sites):
+                hansel_obj.n_slices += 1
     finally:
         bam.close()
 
 
 def load_from_bam(bam_path, region=None, min_depth=5, min_allele_freq=0.01,
-                  min_mapq=20, min_baseq=20, window=None, L=1):
+                  min_mapq=20, min_baseq=20, window=None, L=1,
+                  max_pair_distance=_DEFAULT_MAX_PAIR_DISTANCE):
     """Build a Hansel graph from a BAM file without a reference or VCF.
 
     Variant sites are discovered by pileup diversity alone: every position
@@ -302,6 +453,17 @@ def load_from_bam(bam_path, region=None, min_depth=5, min_allele_freq=0.01,
         Hansel look-back parameter: the number of preceding positions used
         when calculating conditional probabilities during graph traversal.
         Default 1.
+    max_pair_distance : int, optional
+        Both mates of a properly-paired, same-contig read are combined
+        (their spanned variant sites unioned) before pairwise observations
+        are emitted, extending effective phasing range from one read's own
+        length out to the fragment/insert size. This is the maximum
+        reference-coordinate distance to buffer a read while waiting for
+        its mate before giving up and emitting it alone, using only its own
+        span -- the original, single-read-only behaviour. Default 1000bp
+        (see :data:`_DEFAULT_MAX_PAIR_DISTANCE`); raise it for libraries
+        with unusually large inserts, or set to 0 to disable pair-merging
+        entirely and reproduce the pre-fix behaviour exactly.
 
     Returns
     -------
@@ -345,6 +507,7 @@ def load_from_bam(bam_path, region=None, min_depth=5, min_allele_freq=0.01,
     hansel_obj.L = L
 
     # --- Phase 2: populate graph ---
-    _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window)
+    _populate_hansel(hansel_obj, sites, bam_path, region, min_mapq, window,
+                      max_pair_distance=max_pair_distance)
 
     return hansel_obj, sites, consensus

@@ -46,6 +46,33 @@ def _make_read(name, seq, ref_start, header, mapq=60):
     return a
 
 
+def _make_mate_pair(name, seq1, start1, seq2, start2, header, mapq=60):
+    """Create two properly-paired reads representing one DNA fragment.
+
+    *seq1*/*start1* is mate 1 (forward strand, leftmost); *seq2*/*start2* is
+    mate 2 (reverse strand). Both carry the same query name and correct
+    paired-flag/mate-position fields so that ``_populate_hansel``'s
+    QNAME-based mate matching (see ``bam.py``) recognises them as a pair.
+    """
+    a = _make_read(name, seq1, start1, header, mapq=mapq)
+    a.is_paired = True
+    a.is_proper_pair = True
+    a.is_read1 = True
+    a.next_reference_id = 0
+    a.next_reference_start = start2
+    a.mate_is_reverse = True
+
+    b = _make_read(name, seq2, start2, header, mapq=mapq)
+    b.is_paired = True
+    b.is_proper_pair = True
+    b.is_read2 = True
+    b.is_reverse = True
+    b.next_reference_id = 0
+    b.next_reference_start = start1
+
+    return [a, b]
+
+
 def _write_bam(reads, tmp_dir, header=None):
     """Write *reads* to a sorted, indexed BAM; return the path.
 
@@ -971,3 +998,376 @@ class TestExtractSegmentHansel:
 
         assert seg_path is None and seg_probs is None
         assert direct_path is None and direct_probs is None
+
+
+# ---------------------------------------------------------------------------
+# Tests for paired-read linkage (_populate_hansel combining both mates'
+# spanned sites instead of scoring each read independently)
+# ---------------------------------------------------------------------------
+
+def _distant_sites_paired_reads(header):
+    """Two haplotypes at two sites 300bp apart -- too far for a single
+    100bp read to span both, but well within one fragment's insert size
+    when the two mates of a pair are placed one at each site.
+
+    site1 @ ref_pos 100 (covered only by each pair's mate 1, ref 60-160)
+    site2 @ ref_pos 400 (covered only by each pair's mate 2, ref 360-460)
+
+    Haplotype A: 'A' at both sites. Haplotype B: 'C' at both sites.
+    No single mate ever spans both sites -- only the combined pair does.
+    """
+    reads = []
+    for i in range(10):
+        reads += _make_mate_pair(
+            f"hapA_{i:02d}",
+            "A" * 100, 60,
+            "A" * 100, 360,
+            header,
+        )
+    for i in range(10):
+        seq1 = "A" * 40 + "C" + "A" * 59   # 'C' at offset 40 -> ref_pos 100
+        seq2 = "A" * 40 + "C" + "A" * 59   # 'C' at offset 40 -> ref_pos 400
+        reads += _make_mate_pair(
+            f"hapB_{i:02d}",
+            seq1, 60,
+            seq2, 360,
+            header,
+        )
+    return reads
+
+
+class TestPairedReadLinkage:
+
+    def test_distant_sites_linked_via_mate_pairing(self):
+        """Two sites 300bp apart, each covered by only one mate, are
+        correctly linked once both mates' spans are combined."""
+        header = _make_header()
+        reads = _distant_sites_paired_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            hansel_obj, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        assert len(sites) == 2
+        ref_positions = {s["ref_pos"] for s in sites}
+        assert ref_positions == {100, 400}
+
+        aa = hansel_obj.get_observation("A", "A", 1, 2)
+        cc = hansel_obj.get_observation("C", "C", 1, 2)
+        ac = hansel_obj.get_observation("A", "C", 1, 2)
+
+        assert aa == 10, "all 10 hapA pairs should be linked across the two mates"
+        assert cc == 10, "all 10 hapB pairs should be linked across the two mates"
+        assert ac == 0, "no cross-haplotype linkage should appear"
+
+    def test_no_linkage_without_fix_on_same_data(self):
+        """Sanity check on the fixture itself: no single read in this BAM
+        spans both sites -- confirms the result above genuinely comes from
+        mate-pairing, not from some read individually spanning both."""
+        header = _make_header()
+        reads = _distant_sites_paired_reads(header)
+
+        for r in reads:
+            spanned_site1 = r.reference_start <= 100 < r.reference_end
+            spanned_site2 = r.reference_start <= 400 < r.reference_end
+            assert not (spanned_site1 and spanned_site2), (
+                "fixture invariant violated: a single read spans both sites, "
+                "which would make this test meaningless"
+            )
+
+    def test_unpaired_reads_unaffected(self):
+        """Ordinary unpaired reads (is_paired=False, the existing fixtures'
+        shape) behave exactly as before -- no regression for the common
+        amplicon-style case this tool was originally written against."""
+        header = _make_header()
+        reads = _two_haplotype_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            hansel_obj, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        assert hansel_obj.n_slices == 20
+        assert hansel_obj.get_observation("A", "A", 1, 2) >= 1
+        assert hansel_obj.get_observation("C", "C", 1, 2) >= 1
+
+    def test_is_waitable_mate_rejects_unmapped_mate(self):
+        """`_is_waitable_mate` must say no for a read whose mate is
+        flagged unmapped, so such a read is never buffered waiting for a
+        partner that cannot usefully arrive -- it falls back to
+        contributing its own single-read-only observations.
+
+        Unit-tested directly against `_is_waitable_mate` rather than via
+        the full `load_from_bam` -> pileup path: pysam's pileup engine
+        (confirmed empirically in this environment, pysam 0.24.1) silently
+        returns zero columns for an *entire* file if any read claims
+        is_paired with a mate that cannot actually be resolved on disk,
+        which is a pysam/htslib test-fixture-construction quirk unrelated
+        to the logic under test here.
+        """
+        from hansel_gretel.bam import _is_waitable_mate
+
+        header = _make_header()
+        r = _make_read("A_00", "A" * 151, 50, header)
+        r.is_paired = True
+        r.mate_is_unmapped = True
+        r.next_reference_id = 0
+
+        assert _is_waitable_mate(r) is False
+
+    def test_is_waitable_mate_rejects_different_contig(self):
+        """`_is_waitable_mate` must say no for a read whose mate maps to a
+        different contig -- it falls back to single-read-only behaviour
+        rather than waiting for a same-contig partner that will never
+        arrive."""
+        from hansel_gretel.bam import _is_waitable_mate
+
+        header = pysam.AlignmentHeader.from_dict({
+            "HD": {"VN": "1.6", "SO": "coordinate"},
+            "SQ": [
+                {"SN": _CONTIG, "LN": _CONTIG_LEN},
+                {"SN": "chr2", "LN": 1000},
+            ],
+        })
+        r = _make_read("A_00", "A" * 151, 50, header)
+        r.is_paired = True
+        r.next_reference_id = 1  # chr2, a different contig
+        r.next_reference_start = 10
+
+        assert _is_waitable_mate(r) is False
+
+    def test_is_waitable_mate_accepts_same_contig_mapped_mate(self):
+        """`_is_waitable_mate` says yes for the ordinary case: paired,
+        mate mapped, same contig -- the positive control for the two
+        rejection tests above."""
+        from hansel_gretel.bam import _is_waitable_mate
+
+        header = _make_header()
+        r = _make_read("A_00", "A" * 151, 50, header)
+        r.is_paired = True
+        r.next_reference_id = 0
+        r.next_reference_start = 300
+
+        assert _is_waitable_mate(r) is True
+
+    def test_unpaired_read_rejected_by_is_waitable_mate(self):
+        """A plain, unpaired read (is_paired=False, the original amplicon
+        -style fixtures' shape) is correctly treated as having no mate to
+        wait for."""
+        from hansel_gretel.bam import _is_waitable_mate
+
+        header = _make_header()
+        r = _make_read("A_00", "A" * 151, 50, header)
+        # is_paired left at its default False
+
+        assert _is_waitable_mate(r) is False
+
+    def test_conflicting_overlapping_mates_drop_the_disputed_site(self):
+        """When both mates of a pair happen to overlap the same variant
+        site and disagree on the allele there (simulating a sequencing
+        error in one mate), that site is dropped from the merged
+        observation rather than arbitrarily trusting one mate over the
+        other.
+
+        Two real haplotypes (A/C at both site1=100 and site2=120, both
+        mates of every pair overlapping both sites: mate1 ref 60-160,
+        mate2 ref 80-180) establish two genuinely discovered variant
+        sites. One extra pair disagrees between its own two mates at
+        site1 only (mate1 says 'C', mate2 says 'A'), while its mates
+        agree with each other at site2 (both 'A').
+        """
+        header = _make_header()
+        reads = []
+        _SITE1_REF, _SITE2_REF = 100, 120
+        _MATE1_START, _MATE2_START = 60, 80
+
+        def _pair(label, allele, i):
+            # Each mate's offsets are computed relative to its own start,
+            # so both mates land on the *same* two reference positions
+            # (100 and 120) despite starting 20bp apart.
+            seq1 = list("A" * 100)
+            seq1[_SITE1_REF - _MATE1_START] = allele
+            seq1[_SITE2_REF - _MATE1_START] = allele
+            seq2 = list("A" * 100)
+            seq2[_SITE1_REF - _MATE2_START] = allele
+            seq2[_SITE2_REF - _MATE2_START] = allele
+            return _make_mate_pair(
+                f"{label}_{i:02d}",
+                "".join(seq1), _MATE1_START,
+                "".join(seq2), _MATE2_START,
+                header,
+            )
+
+        for i in range(10):
+            reads += _pair("hapA", "A", i)
+        for i in range(10):
+            reads += _pair("hapB", "C", i)
+
+        # Conflicting pair: mate1 'C' at site1 only (site2 stays 'A');
+        # mate2 'A' at site1 (disagreement) and site2 (agrees with mate1).
+        a = _make_read("bad_00", "A" * 40 + "C" + "A" * 59, 60, header)
+        a.is_paired = True
+        a.is_proper_pair = True
+        a.is_read1 = True
+        a.next_reference_id = 0
+        a.next_reference_start = 80
+        a.mate_is_reverse = True
+        b = _make_read("bad_00", "A" * 100, 80, header)  # 'A' at both ref_pos 100 and 120
+        b.is_paired = True
+        b.is_proper_pair = True
+        b.is_read2 = True
+        b.is_reverse = True
+        b.next_reference_id = 0
+        b.next_reference_start = 60
+        reads += [a, b]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            hansel_obj, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+            )
+
+        assert len(sites) == 2, "expected both site1 (100) and site2 (120) to be discovered"
+
+        # The conflicting pair's disputed site1 must be dropped entirely
+        # from its own merged observation -- total (site1, site2)
+        # observations should match only the 20 clean hapA/hapB pairs,
+        # not 21 (which would happen if the conflict were resolved by
+        # arbitrarily keeping one mate's call instead of dropping it).
+        total_obs = sum(
+            hansel_obj.get_observation(x, y, 1, 2)
+            for x in ("A", "C") for y in ("A", "C")
+        )
+        assert total_obs == 20, (
+            f"expected exactly 20 (the unconflicted hapA/hapB pairs), got {total_obs}; "
+            "the conflicting pair's disputed site should have been dropped "
+            "from the merge, not counted under either allele"
+        )
+
+    def test_max_pair_distance_zero_disables_merging(self):
+        """max_pair_distance=0 reproduces the pre-fix, single-read-only
+        behaviour exactly, even for well-formed, properly-paired reads."""
+        header = _make_header()
+        reads = _distant_sites_paired_reads(header)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            hansel_obj, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+                max_pair_distance=0,
+            )
+
+        # No single read spans both sites (confirmed by the sanity test
+        # above), so with merging disabled there should be zero pairwise
+        # observations between them at all.
+        total_obs = sum(
+            hansel_obj.get_observation(a, b, 1, 2)
+            for a in ("A", "C") for b in ("A", "C")
+        )
+        assert total_obs == 0, (
+            "max_pair_distance=0 should disable pair-merging entirely"
+        )
+
+    def test_mate_beyond_max_pair_distance_not_merged(self):
+        """A mate placed further apart than max_pair_distance is evicted
+        and emitted alone, not merged -- the distance cap is respected.
+
+        Same two-haplotype shape as test_distant_sites_linked_via_mate_pairing,
+        but with mate 2 ~2940bp from mate 1 and the cap set to 1000bp:
+        both sites are still discovered (each mate individually has
+        sufficient depth), but no pairwise observation should link them,
+        since no source's combined span ever gets merged.
+        """
+        header = pysam.AlignmentHeader.from_dict({
+            "HD": {"VN": "1.6", "SO": "coordinate"},
+            "SQ": [{"SN": _CONTIG, "LN": 5000}],
+        })
+        reads = []
+        for i in range(10):
+            reads += _make_mate_pair(
+                f"farA_{i:02d}",
+                "A" * 100, 60,
+                "A" * 100, 3000,  # ~2940bp apart, beyond a 1000bp cap
+                header,
+            )
+        for i in range(10):
+            reads += _make_mate_pair(
+                f"farB_{i:02d}",
+                "A" * 40 + "C" + "A" * 59, 60,
+                "A" * 40 + "C" + "A" * 59, 3000,
+                header,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp, header=header)
+            hansel_obj, sites, _ = load_from_bam(
+                bam, min_depth=5, min_allele_freq=0.01, min_mapq=0, min_baseq=0,
+                max_pair_distance=1000,
+            )
+
+        assert len(sites) == 2, "both sites should still be discovered individually"
+        total_obs = sum(
+            hansel_obj.get_observation(a, b, 1, 2)
+            for a in ("A", "C") for b in ("A", "C")
+        )
+        assert total_obs == 0, (
+            "mates ~2940bp apart should not be merged under a 1000bp cap"
+        )
+
+    def test_secondary_alignment_not_merged_as_a_mate(self):
+        """A secondary alignment sharing a query name with a genuine primary
+        read must never be treated as that read's mate.
+
+        Exercises `_populate_hansel` directly with a pre-built `sites` list
+        (bypassing `_discover_variant_sites`/pileup, which -- confirmed
+        empirically in this pysam 0.24.1 environment -- silently returns
+        zero columns for a whole file given certain ambiguous paired-read
+        constructions unrelated to the logic actually under test here,
+        such as three same-QNAME records as this fixture needs).
+        """
+        from hansel_gretel.bam import _populate_hansel
+        from hansel_gretel.hansel import Hansel
+
+        header = _make_header()
+        reads = []
+        for i in range(10):
+            reads += _make_mate_pair(
+                f"p_{i:02d}",
+                "A" * 100, 60,
+                "A" * 100, 360,
+                header,
+            )
+        # A secondary alignment, same query name as "p_00" mate 1, placed
+        # at site2's position with a *different* allele ('C') -- if
+        # wrongly treated as a mate it would corrupt "p_00"'s combined
+        # haplotype to A (site1) + C (site2), a combination no genuine
+        # source in this fixture has.
+        sec = _make_read("p_00", "C" * 100, 360, header)
+        sec.is_paired = True
+        sec.is_secondary = True
+        reads.append(sec)
+
+        sites = [
+            {"contig": _CONTIG, "ref_pos": 100, "alleles": {"A": 10}},
+            {"contig": _CONTIG, "ref_pos": 400, "alleles": {"A": 10, "C": 10}},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = _write_bam(reads, tmp)
+            hansel_obj = Hansel.init_matrix(["A", "C", "G", "T", "N", "_"], ["N", "_"], len(sites))
+            _populate_hansel(hansel_obj, sites, bam, None, min_mapq=0, window=None)
+
+        # If the secondary alignment had been wrongly merged as "p_00"'s
+        # mate, it would corrupt the site2 allele for that source to 'C'
+        # while site1 (from the genuine mate 1) remains 'A', producing a
+        # spurious A/C cross-observation that no real source supports.
+        ac = hansel_obj.get_observation("A", "C", 1, 2)
+        assert ac == 0, (
+            "secondary alignment was incorrectly treated as a mate, "
+            "corrupting one source's combined haplotype"
+        )
+        # The 10 genuine pairs should still be linked normally.
+        assert hansel_obj.get_observation("A", "A", 1, 2) == 10

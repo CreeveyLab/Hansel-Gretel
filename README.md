@@ -1,18 +1,18 @@
-# Hansel & Gretel
+# Hansel-Gretel
 
-**Haplotype reconstruction from metagenomic data — no reference genome or VCF required.**
+**Read demixing by haplotype reconstruction from short- or long-read sequencing data — no reference genome or VCF required.**
 
-Hansel & Gretel recovers strain-level haplotypes from metagenomes by reading a BAM
+Hansel-Gretel de-mmixes reads and recovers strain-level haplotypes from environemtal sequencing data by reading a BAM
 file directly. Variant sites are detected from pileup diversity alone, so neither a
 pre-called VCF nor a reference FASTA is needed. All alleles at variable positions —
 including the dominant (reference-like) allele — are treated equally, so the
 most-abundant haplotype is captured alongside minority variants.
 
-The package combines two previously separate tools:
+The package combines two previously separate tools with some new enhancements:
 
-- **Hansel** — a probabilistically-weighted, graph-inspired data structure that counts
+- **[Hansel](https://github.com/samstudio8/hansel)** — a probabilistically-weighted, graph-inspired data structure that counts
   pairwise co-occurrences of alleles across reads.
-- **Gretel** — an algorithm that traverses the Hansel graph to reconstruct the most
+- **[Gretel](https://github.com/SamStudio8/gretel)** — an algorithm that traverses the Hansel graph to reconstruct the most
   likely haplotypes using an L'th-order Markov look-back.
 
 ---
